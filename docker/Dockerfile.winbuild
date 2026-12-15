@@ -1,0 +1,23 @@
+# Cross-compilation environment for x86_64-pc-windows-msvc.
+# Runs as a Linux container on macOS (arm64 or x64) and produces Windows .exe/.dll files.
+FROM rust:1.100-trixie
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang lld llvm nsis cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add x86_64-pc-windows-msvc \
+    && cargo install cargo-xwin --version 0.25.0 --locked
+
+# Download the MSVC CRT and Windows SDK into the image so the first build is fast.
+ENV XWIN_ACCEPT_LICENSE=1 \
+    XWIN_CACHE_DIR=/opt/xwin \
+    CARGO_TARGET_DIR=/target
+RUN cargo new --lib /tmp/warm && cd /tmp/warm \
+    && cargo xwin build --release --target x86_64-pc-windows-msvc \
+    && rm -rf /tmp/warm /target
+
+# Formatting and lints run in the same environment as the Windows build.
+RUN rustup component add rustfmt clippy
+
+WORKDIR /src

@@ -1,0 +1,438 @@
+//! Repairs that make a mesh printable, applied in this order:
+//!
+//! 1. drop triangles with a repeated corner and repeated copies of a triangle;
+//! 2. stitch cracks by merging open-edge corners closer than a tolerance;
+//! 3. orient every connected patch consistently (the majority wins);
+//! 4. fill each closed hole: minimum-area triangulation, or a fan around the
+//!    centre for very long boundaries;
+//! 5. turn closed shells that face inwards the right way out.
+//!
+//! Intersections between shells are left alone: pre-supported models are
+//! meant to overlap and resin slicers handle that.
+
+use std::collections::VecDeque;
+
+use mesh_core::glam::{DVec3, Vec3};
+use mesh_core::topology::{self, UnionFind};
+use mesh_core::{Mesh, analyze};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Above this many boundary vertices the O(n³) triangulation is replaced by a fan.
+const MAX_TRIANGULATED_HOLE: usize = 400;
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Corners of open edges closer than this are merged, in mm. 0 disables stitching.
+    pub stitch_tolerance: f32,
+    pub fill_holes: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        // Far below the XY resolution of resin printers (~20–50 µm).
+        Options { stitch_tolerance: 0.01, fill_holes: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Triangles with a repeated corner, or the same corners as an earlier triangle.
+    pub removed_triangles: usize,
+    pub stitched_vertices: usize,
+    pub flipped_triangles: usize,
+    pub holes_filled: usize,
+    /// Boundaries that do not close into a loop; left open.
+    pub holes_left: usize,
+    pub added_triangles: usize,
+    pub inverted_shells_fixed: usize,
+}
+
+impl Summary {
+    pub fn changed(&self) -> bool {
+        *self != Summary::default()
+    }
+}
+
+pub fn repair(input: &Mesh, options: &Options) -> (Mesh, Summary) {
+    let mut mesh = input.clone();
+    let mut summary = Summary { removed_triangles: remove_bad_triangles(&mut mesh), ..Default::default() };
+    if options.stitch_tolerance > 0.0 {
+        summary.stitched_vertices = stitch(&mut mesh, options.stitch_tolerance);
+        summary.removed_triangles += remove_bad_triangles(&mut mesh);
+    }
+    summary.flipped_triangles = orient(&mut mesh);
+    if options.fill_holes {
+        let before = mesh.triangles.len();
+        (summary.holes_filled, summary.holes_left) = fill_holes(&mut mesh);
+        summary.added_triangles = mesh.triangles.len() - before;
+    }
+    summary.inverted_shells_fixed = fix_inverted_shells(&mut mesh);
+    compact(&mut mesh);
+    (mesh, summary)
+}
+
+fn is_collapsed(t: &[u32; 3]) -> bool {
+    t[0] == t[1] || t[1] == t[2] || t[0] == t[2]
+}
+
+fn remove_bad_triangles(mesh: &mut Mesh) -> usize {
+    let before = mesh.triangles.len();
+    let mut seen = FxHashSet::default();
+    mesh.triangles.retain(|t| {
+        let mut corners = *t;
+        corners.sort_unstable();
+        !is_collapsed(t) && seen.insert(corners)
+    });
+    before - mesh.triangles.len()
+}
+
+/// Merges open-edge corners that lie within `tolerance` of each other, using a
+/// hash grid with cells of that size. Returns the number of vertices merged away.
+fn stitch(mesh: &mut Mesh, tolerance: f32) -> usize {
+    let uses = topology::edge_uses(&mesh.triangles);
+    let mut boundary: Vec<u32> =
+        topology::edges(&uses).filter(|g| g.len() == 1).flat_map(|g| g[0].vertices()).collect();
+    boundary.sort_unstable();
+    boundary.dedup();
+    if boundary.is_empty() {
+        return 0;
+    }
+
+    let pos = |v: u32| mesh.positions[v as usize];
+    let cell = |p: Vec3| (p / tolerance).floor().to_array().map(|c| c as i64);
+    let mut grid: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
+    for &v in &boundary {
+        grid.entry(cell(pos(v))).or_default().push(v);
+    }
+    let mut merged = UnionFind::new(mesh.positions.len());
+    let max_dist2 = tolerance * tolerance;
+    for &v in &boundary {
+        let [cx, cy, cz] = cell(pos(v));
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(nearby) = grid.get(&[cx + dx, cy + dy, cz + dz]) else { continue };
+                    for &u in nearby {
+                        if u > v && pos(u).distance_squared(pos(v)) <= max_dist2 {
+                            merged.union(u, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut count = 0;
+    let remap: Vec<u32> = (0..mesh.positions.len() as u32)
+        .map(|v| {
+            let root = merged.find(v);
+            count += usize::from(root != v);
+            root
+        })
+        .collect();
+    for t in &mut mesh.triangles {
+        *t = t.map(|v| remap[v as usize]);
+    }
+    count
+}
+
+/// Flips triangles so that the two faces of every manifold edge traverse it
+/// in opposite directions. Within each connected patch the orientation of the
+/// majority is kept, so the fewest triangles change. Returns how many flipped.
+fn orient(mesh: &mut Mesh) -> usize {
+    const NONE: u32 = u32::MAX;
+    let n = mesh.triangles.len();
+    let uses = topology::edge_uses(&mesh.triangles);
+    // A triangle has three edges, so at most three manifold neighbours.
+    let mut neighbours = vec![[(NONE, false); 3]; n];
+    let mut link = |f: u32, g: u32, same_direction: bool| {
+        if let Some(slot) = neighbours[f as usize].iter_mut().find(|s| s.0 == NONE) {
+            *slot = (g, same_direction);
+        }
+    };
+    for group in topology::edges(&uses) {
+        if let [a, b] = group {
+            let same = a.reversed() == b.reversed();
+            link(a.face(), b.face(), same);
+            link(b.face(), a.face(), same);
+        }
+    }
+
+    let mut flip: Vec<Option<bool>> = vec![None; n];
+    let mut queue = VecDeque::new();
+    let mut patch = Vec::new();
+    let mut flipped = 0;
+    for start in 0..n {
+        if flip[start].is_some() {
+            continue;
+        }
+        flip[start] = Some(false);
+        queue.push_back(start as u32);
+        patch.clear();
+        while let Some(f) = queue.pop_front() {
+            patch.push(f);
+            let flip_f = flip[f as usize] == Some(true);
+            for &(g, same_direction) in &neighbours[f as usize] {
+                if g != NONE && flip[g as usize].is_none() {
+                    flip[g as usize] = Some(flip_f ^ same_direction);
+                    queue.push_back(g);
+                }
+            }
+        }
+        let marked = patch.iter().filter(|&&f| flip[f as usize] == Some(true)).count();
+        let keep_marked = marked * 2 > patch.len();
+        for &f in &patch {
+            if (flip[f as usize] == Some(true)) != keep_marked {
+                mesh.triangles[f as usize].swap(1, 2);
+                flipped += 1;
+            }
+        }
+    }
+    flipped
+}
+
+/// Returns (filled, left open).
+fn fill_holes(mesh: &mut Mesh) -> (usize, usize) {
+    let report = analyze(mesh);
+    let (mut filled, mut left) = (0, 0);
+    for hole in &report.holes {
+        if !hole.closed || hole.vertices.len() < 3 {
+            left += 1;
+            continue;
+        }
+        if hole.vertices.len() <= MAX_TRIANGULATED_HOLE {
+            triangulate_min_area(mesh, &hole.vertices);
+        } else {
+            fan(mesh, &hole.vertices);
+        }
+        filled += 1;
+    }
+    (filled, left)
+}
+
+/// A boundary loop runs along its edges in the direction their faces use them,
+/// so a patch triangle must use each boundary edge the other way round.
+fn push_patch_triangle(mesh: &mut Mesh, t: [u32; 3]) {
+    if !is_collapsed(&t) {
+        mesh.triangles.push(t);
+    }
+}
+
+/// Minimum-area triangulation of a boundary loop by dynamic programming over
+/// its diagonals, O(n³) time and O(n²) memory.
+fn triangulate_min_area(mesh: &mut Mesh, boundary: &[u32]) {
+    let n = boundary.len();
+    let p: Vec<DVec3> = boundary.iter().map(|&v| mesh.positions[v as usize].as_dvec3()).collect();
+    let area = |i: usize, k: usize, j: usize| (p[k] - p[i]).cross(p[j] - p[i]).length();
+    let mut cost = vec![0.0f64; n * n];
+    let mut split = vec![0u32; n * n];
+    for span in 2..n {
+        for i in 0..n - span {
+            let j = i + span;
+            let (mut best, mut best_k) = (f64::INFINITY, i + 1);
+            for k in i + 1..j {
+                let c = cost[i * n + k] + cost[k * n + j] + area(i, k, j);
+                if c < best {
+                    (best, best_k) = (c, k);
+                }
+            }
+            cost[i * n + j] = best;
+            split[i * n + j] = best_k as u32;
+        }
+    }
+    let mut pending = vec![(0, n - 1)];
+    while let Some((i, j)) = pending.pop() {
+        if j - i < 2 {
+            continue;
+        }
+        let k = split[i * n + j] as usize;
+        push_patch_triangle(mesh, [boundary[j], boundary[k], boundary[i]]);
+        pending.push((i, k));
+        pending.push((k, j));
+    }
+}
+
+/// Fan around a new vertex at the loop's centroid.
+fn fan(mesh: &mut Mesh, boundary: &[u32]) {
+    let sum: DVec3 = boundary.iter().map(|&v| mesh.positions[v as usize].as_dvec3()).sum();
+    let center = mesh.positions.len() as u32;
+    mesh.positions.push((sum / boundary.len() as f64).as_vec3());
+    for i in 0..boundary.len() {
+        let (a, b) = (boundary[i], boundary[(i + 1) % boundary.len()]);
+        push_patch_triangle(mesh, [b, a, center]);
+    }
+}
+
+fn fix_inverted_shells(mesh: &mut Mesh) -> usize {
+    let report = analyze(mesh);
+    let inverted: Vec<bool> = report.shells.iter().map(|s| s.is_inverted()).collect();
+    for (t, &shell) in mesh.triangles.iter_mut().zip(&report.triangle_shell) {
+        if inverted[shell as usize] {
+            t.swap(1, 2);
+        }
+    }
+    report.inverted_shells()
+}
+
+/// Drops vertices no triangle uses any more.
+fn compact(mesh: &mut Mesh) {
+    const UNUSED: u32 = u32::MAX;
+    let mut remap = vec![UNUSED; mesh.positions.len()];
+    let mut positions = Vec::with_capacity(mesh.positions.len());
+    for t in &mut mesh.triangles {
+        for v in t {
+            let slot = &mut remap[*v as usize];
+            if *slot == UNUSED {
+                *slot = positions.len() as u32;
+                positions.push(mesh.positions[*v as usize]);
+            }
+            *v = *slot;
+        }
+    }
+    mesh.positions = positions;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::primitives::cuboid;
+    use mesh_core::{Report, stl};
+
+    fn repaired(mesh: &Mesh) -> (Mesh, Summary, Report) {
+        let (fixed, summary) = repair(mesh, &Options::default());
+        let report = analyze(&fixed);
+        (fixed, summary, report)
+    }
+
+    fn volume(report: &Report) -> f64 {
+        report.shells.iter().map(|s| s.signed_volume).sum()
+    }
+
+    fn unit_cube() -> Mesh {
+        cuboid(Vec3::ZERO, Vec3::ONE)
+    }
+
+    /// Tube along Z with both ends open and outward-facing walls.
+    fn open_tube(segments: u32, radius: f32, height: f32) -> Mesh {
+        let ring = |z: f32| {
+            (0..segments).map(move |i| {
+                let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+                Vec3::new(radius * a.cos(), radius * a.sin(), z)
+            })
+        };
+        let positions = ring(0.0).chain(ring(height)).collect();
+        let triangles = (0..segments)
+            .flat_map(|i| {
+                let j = (i + 1) % segments;
+                let (b0, b1, t0, t1) = (i, j, segments + i, segments + j);
+                [[b0, b1, t1], [b0, t1, t0]]
+            })
+            .collect();
+        Mesh { positions, triangles }
+    }
+
+    #[test]
+    fn clean_mesh_is_left_unchanged() {
+        let (fixed, summary, _) = repaired(&unit_cube());
+        assert!(!summary.changed());
+        let same: Vec<_> = unit_cube().iter_triangles().collect();
+        assert_eq!(fixed.iter_triangles().collect::<Vec<_>>(), same);
+    }
+
+    #[test]
+    fn fills_a_missing_triangle() {
+        let mut m = unit_cube();
+        m.triangles.remove(4);
+        let (_, summary, report) = repaired(&m);
+        assert!(report.is_print_ready());
+        assert_eq!((summary.holes_filled, summary.added_triangles), (1, 1));
+        assert!((volume(&report) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fills_a_missing_face() {
+        let mut m = unit_cube();
+        m.triangles.drain(0..2);
+        let (_, summary, report) = repaired(&m);
+        assert!(report.is_print_ready());
+        assert_eq!(summary.added_triangles, 2);
+        assert!((volume(&report) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flips_the_odd_triangle_out() {
+        let mut m = unit_cube();
+        m.triangles[7].swap(1, 2);
+        let (_, summary, report) = repaired(&m);
+        assert_eq!(summary.flipped_triangles, 1);
+        assert!(report.is_print_ready());
+    }
+
+    #[test]
+    fn turns_an_inverted_cube_right_way_out() {
+        let mut m = unit_cube();
+        m.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+        let (_, summary, report) = repaired(&m);
+        assert_eq!(summary.inverted_shells_fixed, 1);
+        assert!(report.is_print_ready());
+        assert!((volume(&report) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stitches_a_cracked_seam() {
+        // The top face's corners are written slightly off, as some exporters do.
+        let cube = unit_cube();
+        let soup: Vec<_> = cube
+            .iter_triangles()
+            .enumerate()
+            .map(|(i, t)| if i == 2 || i == 3 { t.map(|v| v + Vec3::splat(2e-4)) } else { t })
+            .collect();
+        let cracked = Mesh::from_triangles(&soup);
+        assert!(!analyze(&cracked).is_print_ready());
+        let (_, summary, report) = repaired(&cracked);
+        assert_eq!(summary.stitched_vertices, 4);
+        assert_eq!(summary.holes_filled, 0);
+        assert!(report.is_print_ready());
+    }
+
+    #[test]
+    fn removes_collapsed_and_repeated_triangles() {
+        let mut m = unit_cube();
+        let t = m.triangles[3];
+        m.triangles.push([t[0], t[2], t[1]]);
+        m.triangles.push([0, 0, 1]);
+        let (fixed, summary, report) = repaired(&m);
+        assert_eq!(summary.removed_triangles, 2);
+        assert_eq!(fixed.triangles.len(), 12);
+        assert!(report.is_print_ready());
+    }
+
+    #[test]
+    fn caps_both_ends_of_a_tube() {
+        let (segments, r, h) = (64, 5.0, 10.0);
+        let (_, summary, report) = repaired(&open_tube(segments, r, h));
+        assert_eq!(summary.holes_filled, 2);
+        assert!(report.is_print_ready());
+        let n = segments as f64;
+        let expected = 0.5 * n * (r as f64).powi(2) * (std::f64::consts::TAU / n).sin() * h as f64;
+        assert!((volume(&report) - expected).abs() / expected < 1e-4);
+    }
+
+    #[test]
+    fn caps_long_boundaries_with_a_fan() {
+        let (_, summary, report) = repaired(&open_tube(MAX_TRIANGULATED_HOLE as u32 + 50, 20.0, 5.0));
+        assert_eq!(summary.holes_filled, 2);
+        assert!(report.is_print_ready());
+    }
+
+    #[test]
+    fn repairs_the_holed_sample_and_keeps_its_shells() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/destekli-delikli.stl");
+        let mesh = Mesh::from_triangles(&stl::read_file(path).unwrap());
+        let shells = analyze(&mesh).shells.len();
+        let (_, summary, report) = repaired(&mesh);
+        assert_eq!(summary.holes_filled, 1);
+        assert!(report.is_print_ready());
+        assert_eq!(report.shells.len(), shells);
+    }
+}

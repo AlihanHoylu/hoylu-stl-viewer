@@ -1,0 +1,13 @@
+[package]
+name = "mesh-core"
+description = "STL I/O, indexed meshes and topology analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glam.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true

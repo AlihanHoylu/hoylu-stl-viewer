@@ -1,0 +1,11 @@
+[package]
+name = "mesh-repair"
+description = "Repairs that make meshes printable: cleanup, stitching, orientation, hole filling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+rustc-hash.workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "app"
+description = "Desktop viewer and print preparation app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hoylu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+eframe.workspace = true
+glam.workspace = true
+mesh-core.workspace = true
+mesh-repair.workspace = true
+rfd.workspace = true
+serde.workspace = true
+png.workspace = true
