@@ -1,13 +1,10 @@
 //! Automatic plate layout for flat, pre-supported resin parts.
 //!
-//! Parts keep their height and orientation and only rotate about Z. Each
-//! part's top-view silhouette (supports included) is rasterised on a grid and
-//! inflated by half the gap plus one cell, so silhouettes that do not overlap
-//! on the grid are at least `gap` apart in reality.
-//!
-//! Placement is bottom-left first fit, tallest parts first. Resin print time
-//! depends on the tallest part on a plate, so tall parts end up together and
-//! shorter ones fill the remaining space for free.
+//! Parts rotate only around Z. Compare a raster first-fit layout with
+//! interlocking strips along both axes. Include every projected triangle
+//! (including supports) and keep the requested gap in the XY plane.
+
+mod rows;
 
 use mesh_core::glam::{Mat4, Vec2, Vec3};
 use mesh_core::{Aabb, Mesh, Triangle};
@@ -97,72 +94,130 @@ pub fn arrange(parts: &[Part], settings: &Settings) -> Layout {
         .par_iter()
         .zip(&bounds)
         .map(|(p, b)| {
-            if b.size().z > settings.max_height {
+            if p.count == 0 || b.size().z > settings.max_height {
                 return Vec::new();
             }
             angles.par_iter().filter_map(|&a| Footprint::new(p.mesh, a, cell, pad, usable)).collect()
         })
         .collect();
 
-    let mut instances: Vec<usize> =
-        parts.iter().enumerate().flat_map(|(i, p)| std::iter::repeat_n(i, p.count)).collect();
-    instances.sort_by(|&a, &b| {
+    let mut order: Vec<_> = (0..parts.len()).filter(|&i| parts[i].count > 0).collect();
+    let area = |i: usize| footprints[i].first().map_or(0, |f| f.area);
+    order.sort_by(|&a, &b| {
         let height = |i: usize| bounds[i].size().z;
-        let area = |i: usize| footprints[i].first().map_or(0, |f| f.area);
         height(b).total_cmp(&height(a)).then_with(|| area(b).cmp(&area(a)))
     });
 
-    let mut layout = Layout::default();
-    let mut grids: Vec<Grid> = Vec::new();
-    for part in instances {
-        if layout.too_large.contains(&part) {
-            continue;
-        }
-        let spot =
-            grids.iter().enumerate().find_map(|(plate, grid)| best_spot(grid, &footprints[part]).map(|s| (plate, s)));
-        let (plate, (rotation, gx, gy)) = match spot {
-            Some(found) => found,
-            None => {
-                let grid = Grid::new(grid_w, grid_h);
-                let Some(s) = best_spot(&grid, &footprints[part]) else {
-                    layout.too_large.push(part);
-                    continue;
+    let raster = |sequence: &[usize], prefer_low_top: bool| {
+        let mut layout = Layout::default();
+        let mut grids: Vec<Grid> = Vec::new();
+        for &part in sequence {
+            // A full grid can never gain a new spot for the same part.
+            let mut start = 0;
+            for _ in 0..parts[part].count {
+                let spot =
+                    grids.iter().enumerate().skip(start).find_map(|(plate, grid)| {
+                        best_spot(grid, &footprints[part], prefer_low_top).map(|s| (plate, s))
+                    });
+                let (plate, (rotation, gx, gy)) = match spot {
+                    Some(found) => found,
+                    None => {
+                        let grid = Grid::new(grid_w, grid_h);
+                        let Some(s) = best_spot(&grid, &footprints[part], prefer_low_top) else {
+                            layout.too_large.push(part);
+                            break;
+                        };
+                        grids.push(grid);
+                        layout.plates.push(Plate::default());
+                        (grids.len() - 1, s)
+                    }
                 };
-                grids.push(grid);
-                layout.plates.push(Plate::default());
-                (grids.len() - 1, s)
+                start = plate;
+                let fp = &footprints[part][rotation];
+                grids[plate].occupy(fp, gx, gy);
+                let xy = grid_origin + Vec2::new(gx as f32, gy as f32) * cell - fp.origin;
+                let size = bounds[part].size();
+                let target = &mut layout.plates[plate];
+                target.placements.push(Placement { part, angle: fp.angle, offset: xy.extend(-bounds[part].min.z) });
+                target.height = target.height.max(size.z);
             }
-        };
-        let fp = &footprints[part][rotation];
-        grids[plate].occupy(fp, gx, gy);
-        let xy = grid_origin + Vec2::new(gx as f32, gy as f32) * cell - fp.origin;
-        let size = bounds[part].size();
-        let target = &mut layout.plates[plate];
-        target.placements.push(Placement { part, angle: fp.angle, offset: xy.extend(-bounds[part].min.z) });
-        target.height = target.height.max(size.z);
+        }
+        layout
+    };
+    let mut layout = raster(&order, false);
+    if order.len() > 1 {
+        let mut by_area = order.clone();
+        by_area.sort_by_key(|&i| std::cmp::Reverse(area(i)));
+        let alternative = raster(&by_area, true);
+        if better(&alternative, &layout, &bounds, settings.gap) {
+            layout = alternative;
+        }
+    }
+    if order.iter().any(|&i| parts[i].count > 1 || footprints[i].is_empty() || layout.too_large.contains(&i)) {
+        let (horizontal, vertical) = rayon::join(
+            || rows::arrange(parts, settings, &angles, &order, false),
+            || rows::arrange(parts, settings, &angles, &order, true),
+        );
+        for candidate in [horizontal, vertical] {
+            if better(&candidate, &layout, &bounds, settings.gap) {
+                layout = candidate;
+            }
+        }
     }
     layout
 }
 
-/// Every triangle of a plate, in plate coordinates.
-pub fn plate_triangles(meshes: &[&Mesh], plate: &Plate) -> Vec<Triangle> {
-    plate
-        .placements
-        .iter()
-        .flat_map(|p| {
-            let m = p.transform();
-            meshes[p.part].iter_triangles().map(move |t| t.map(|v| m.transform_point3(v)))
-        })
-        .collect()
+// Never trade a missing part for a smaller layout. For equal plate counts,
+// prefer lower total print height, fuller first plates, then compact bounds.
+fn better(a: &Layout, b: &Layout, bounds: &[Aabb], gap: f32) -> bool {
+    let count = |l: &Layout| l.plates.iter().map(|p| p.placements.len()).sum::<usize>();
+    let height = |l: &Layout| l.plates.iter().map(|p| p.height).sum::<f32>();
+    let area = |l: &Layout| {
+        l.plates
+            .iter()
+            .map(|plate| {
+                let mut rect = Aabb::EMPTY;
+                for p in &plate.placements {
+                    let b = bounds[p.part];
+                    let m = p.transform();
+                    for x in [b.min.x, b.max.x] {
+                        for y in [b.min.y, b.max.y] {
+                            rect = rect.with(m.transform_point3(Vec3::new(x, y, 0.0)));
+                        }
+                    }
+                }
+                let size = rect.size();
+                (size.x + gap) * (size.y + gap)
+            })
+            .sum::<f32>()
+    };
+    count(a)
+        .cmp(&count(b))
+        .then_with(|| b.plates.len().cmp(&a.plates.len()))
+        .then_with(|| height(b).total_cmp(&height(a)))
+        .then_with(|| a.plates.iter().map(|p| p.placements.len()).cmp(b.plates.iter().map(|p| p.placements.len())))
+        .then_with(|| area(b).total_cmp(&area(a)))
+        .is_gt()
+}
+
+/// Stream plate triangles. A full plate of detailed parts can exceed 10M
+/// triangles, but the binary STL writer only needs their count in advance.
+pub fn plate_triangles(meshes: &[&Mesh], plate: &Plate) -> impl ExactSizeIterator<Item = Triangle> {
+    let count: usize = plate.placements.iter().map(|p| meshes[p.part].triangles.len()).sum();
+    let mut triangles = plate.placements.iter().flat_map(|p| {
+        let m = p.transform();
+        meshes[p.part].iter_triangles().map(move |t| t.map(|v| m.transform_point3(v)))
+    });
+    (0..count).map(move |_| triangles.next().expect("plate triangle count"))
 }
 
 /// Lowest (then leftmost) free spot over all rotations: (rotation, x, y).
-fn best_spot(grid: &Grid, footprints: &[Footprint]) -> Option<(usize, usize, usize)> {
+fn best_spot(grid: &Grid, footprints: &[Footprint], prefer_low_top: bool) -> Option<(usize, usize, usize)> {
     footprints
         .par_iter()
         .enumerate()
         .filter_map(|(r, fp)| grid.find(fp).map(|(x, y)| (r, x, y)))
-        .min_by_key(|&(r, x, y)| (y, x, r))
+        .min_by_key(|&(r, x, y)| (if prefer_low_top { y + footprints[r].height } else { y }, x, r))
 }
 
 /// A rotated, inflated silhouette as filled runs per row.
@@ -487,10 +542,43 @@ mod tests {
         let cube = cuboid(Vec3::splat(100.0), Vec3::splat(110.0));
         let s = settings(50.0);
         let layout = arrange(&[Part { mesh: &cube, count: 2 }], &s);
-        let tris = plate_triangles(&[&cube], &layout.plates[0]);
+        let tris: Vec<_> = plate_triangles(&[&cube], &layout.plates[0]).collect();
         assert_eq!(tris.len(), 24);
         let b = Aabb::from_points(tris.iter().flatten());
         assert!(b.min.z.abs() < 1e-4 && b.max.x <= 25.0 && b.min.x >= -25.0);
+    }
+
+    #[test]
+    fn stems_nest_with_verified_clearance_and_repeatable_layout() {
+        let head = cuboid(Vec3::new(-4.5, 0.0, 0.0), Vec3::new(4.5, 9.5, 3.0));
+        let stem = cuboid(Vec3::new(-1.0, -3.5, 0.0), Vec3::new(1.0, 0.0, 2.0));
+        let mesh = Mesh::from_triangles(&head.iter_triangles().chain(stem.iter_triangles()).collect::<Vec<_>>());
+        let s = Settings { plate: Vec2::new(68.0, 25.0), rotations: 2, ..settings(68.0) };
+        let run = || arrange(&[Part { mesh: &mesh, count: 11 }], &s);
+        let layout = run();
+        assert_eq!(layout.plates.len(), 1);
+        let placements = &layout.plates[0].placements;
+        assert_eq!(placements.len(), 11);
+        assert!(placements.iter().any(|p| p.angle > 3.0));
+        for (i, p) in placements.iter().enumerate() {
+            let b = placed_bounds(&mesh, p);
+            assert!(b.min.x >= -34.001 && b.min.y >= -12.501 && b.max.x <= 34.001 && b.max.y <= 12.501);
+            for q in &placements[..i] {
+                for a in [&head, &stem] {
+                    for b in [&head, &stem] {
+                        assert!(gap_between(placed_bounds(a, p), placed_bounds(b, q)) >= s.gap - 1e-4);
+                    }
+                }
+            }
+        }
+        let again = run();
+        for (p, q) in placements.iter().zip(&again.plates[0].placements) {
+            assert_eq!(p.angle, q.angle);
+            assert_eq!(p.offset, q.offset);
+        }
+        let locked = arrange(&[Part { mesh: &mesh, count: 11 }], &Settings { rotations: 1, ..s });
+        assert!(locked.plates.len() > 1);
+        assert!(locked.plates.iter().flat_map(|p| &p.placements).all(|p| p.angle == 0.0));
     }
 
     #[test]

@@ -33,9 +33,19 @@ curl.exe -fsSL --retry 3 -o $setup https://github.com/AlihanHoylu/hoylu-stl-view
 if ($LASTEXITCODE -eq 0) { Start-Process -FilePath $setup -ArgumentList '/S' -Wait }
 ```
 
+## Model kontrolü ve onarım
+
+Üçgen ve kabuk sayıları modelin yapısını gösterir. Açık kenar sayısı sıfır olsa bile aynı kenarı üç veya daha fazla yüz paylaşabilir. **Onar** işleminden sonra Hoylu modeli yeniden analiz eder ve çözülemeyen sorunları gösterir.
+
+Varsayılan onarım, 0,1 mm ve altındaki kısa kenarlarda dört yüzün dengeli biçimde buluştuğu temasları ayırmayı dener. Çok ince yüzleri de yeniden üçgenler. Bu işlem, tabla koordinatlarına taşınan üçgenlerin STL'ye yazılırken sıfır alana düşmesini azaltır. Komut satırında `--tolerance 0` bu yerel düzeltmeleri ve çatlak dikmeyi kapatır. Onarılan dosyayı kaydettikten sonra dilimleyicide katmanları ve destekleri kontrol edin.
+
 ## Tabla dizimi
 
 Uygulamada üstteki **Tabla dizimi** sekmesinde her model için adet, tabla ölçüsü (X × Y × Z), parçalar arası boşluk ve kenar payı ayarlanır. **Diz** parçaları birbirine değmeden yerleştirir; sığmayanlar için yeni tablalar açılır ve yan yana çizilir. Yüksek parçalar aynı tablada toplanır, çünkü reçine baskıda süreyi tabladaki en yüksek parça belirler. **Tablaları STL olarak kaydet…** her tablayı ayrı bir dosyaya (`tabla-1.stl`, `tabla-2.stl` …) yazar.
+
+Bir modelden birden fazla kopya istiyorsanız modeli bir kez açıp **Adet** değerini artırın. Saplı parçalar için **90° adımlarla** veya **45° adımlarla** seçeneği karşılıklı sıralara izin verir. Hoylu, destekler dahil tüm üçgenlerin üstten izdüşümünü kullanır. Parçalar arasındaki boşluk yatay düzlemde ölçülür.
+
+Algoritma, tablanın iki yönünde tek ve çift sıraları dener. Çift sıralarda bir tekrar aralığı boyunca 512 farklı kaydırmayı tarar. Dinamik programlama, hesaplanan sıra seçenekleri arasından belirli bir adedi en az yükseklikte yerleştiren kombinasyonu bulur. Bu sonuç, serbest yerleşim denemeleriyle karşılaştırılır. Öncelik tüm parçaları yerleştirmek, ardından tabla sayısını ve toplam baskı yüksekliğini azaltmaktır. Arama, olası tüm açılar ve konumlar için mutlak optimumu garanti etmez.
 
 Gezgin'den:
 - STL dosyalarını seçip sağ tık → **Gönder → Hoylu ile tablaya diz**

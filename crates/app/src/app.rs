@@ -10,6 +10,7 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, StrokeKind};
 use eframe::egui_wgpu;
 use glam::{Mat4, Vec2, Vec3};
 use mesh_core::{Aabb, Mesh, Report, analyze, stl};
+use mesh_repair::Outcome;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::OrbitCamera;
@@ -67,7 +68,7 @@ struct Model {
     color: [f32; 4],
     load_time: Duration,
     repairing: bool,
-    /// Set once the model has been repaired in this session.
+    /// Most recent attempt, including one that could not fix the model.
     repaired: Option<mesh_repair::Summary>,
     /// Bumped whenever the mesh changes, so stale plate layouts are noticed.
     generation: u32,
@@ -195,12 +196,14 @@ impl HoyluApp {
                 Message::Repaired { id, mesh, report, summary } => {
                     // The model may have been removed while it was being repaired.
                     let Some(model) = self.models.iter_mut().find(|m| m.id == id) else { continue };
-                    SceneResources::upload_mesh(&self.gpu, id, &mesh, &defect_lines(&mesh, &report));
-                    model.mesh = Arc::new(mesh);
-                    model.report = report;
+                    if summary.changed() {
+                        SceneResources::upload_mesh(&self.gpu, id, &mesh, &defect_lines(&mesh, &report));
+                        model.mesh = Arc::new(mesh);
+                        model.report = report;
+                        model.generation += 1;
+                    }
                     model.repairing = false;
                     model.repaired = Some(summary);
-                    model.generation += 1;
                 }
                 Message::Arranged(arranged) => {
                     self.arrange.running = false;
@@ -226,7 +229,7 @@ impl HoyluApp {
     fn save(&mut self, id: ModelId) {
         let Some(model) = self.models.iter().find(|m| m.id == id) else { return };
         let stem = model.path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned());
-        let name = if model.repaired.is_some() { format!("{stem}-onarilmis.stl") } else { format!("{stem}.stl") };
+        let name = if model.generation > 0 { format!("{stem}-onarilmis.stl") } else { format!("{stem}.stl") };
         let mut dialog = rfd::FileDialog::new().add_filter("STL", &["stl"]).set_file_name(name);
         if let Some(dir) = model.path.parent() {
             dialog = dialog.set_directory(dir);
@@ -493,10 +496,11 @@ fn report_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     let r = &model.report;
     let size = r.bounds.size();
     egui::Grid::new(("stats", model.id)).num_columns(2).show(ui, |ui| {
-        ui.label("Üçgen");
+        ui.label("Üçgen").on_hover_text("Modelin yüzeyini oluşturan üçgenlerin toplam sayısı.");
         ui.label(group(r.triangles));
         ui.end_row();
-        ui.label("Kabuk");
+        ui.label("Kabuk")
+            .on_hover_text("Model, destekler ve taban ayrı kabuklar oluşturabilir. Bu sayı hata sayısını göstermez.");
         ui.label(group(r.shells.len()));
         ui.end_row();
         ui.label("Ölçü");
@@ -507,16 +511,23 @@ fn report_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.end_row();
     });
 
-    if r.is_print_ready() {
-        ui.colored_label(Color32::from_rgb(80, 190, 110), "✔ Baskıya hazır");
-    } else {
-        ui.colored_label(Color32::LIGHT_RED, "✖ Onarım gerekli");
-    }
+    let outcome = model.repaired.as_ref().map(|s| s.outcome(r));
+    let ready = Color32::from_rgb(80, 190, 110);
+    let (color, status) = match outcome {
+        Some(Outcome::Unresolved) => (Color32::LIGHT_RED, "Otomatik onarım yapılamadı. Sorunlar devam ediyor."),
+        Some(Outcome::Partial) => (Color32::LIGHT_RED, "Kısmen onarıldı. Sorunlar devam ediyor."),
+        Some(Outcome::Repaired) => (ready, "✔ Onarıldı, baskıya hazır"),
+        Some(Outcome::AlreadyReady) => (ready, "✔ Onarım gerekmiyor"),
+        None if r.is_print_ready() => (ready, "✔ Baskıya hazır"),
+        None => (Color32::LIGHT_RED, "✖ Onarım gerekli"),
+    };
+    ui.colored_label(color, status);
     ui.horizontal(|ui| {
         if model.repairing {
             ui.spinner();
             ui.label("Onarılıyor…");
-        } else if !r.is_print_ready() && ui.button("Onar").clicked() {
+        } else if matches!(outcome, None | Some(Outcome::Partial)) && !r.is_print_ready() && ui.button("Onar").clicked()
+        {
             actions.push(Action::Repair(model.id));
         }
         if ui.add_enabled(!model.repairing, egui::Button::new("STL olarak kaydet…")).clicked() {
@@ -533,7 +544,12 @@ fn report_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         }
     };
     issue(ui, r.open_edges.len(), &format!("Açık kenar ({} delik)", group(r.holes.len())), OPEN_EDGE);
-    issue(ui, r.non_manifold_edges.len(), "Manifold olmayan kenar", NON_MANIFOLD_EDGE);
+    issue(ui, r.non_manifold_edges.len(), "Üç veya daha fazla yüzün paylaştığı kenar", NON_MANIFOLD_EDGE);
+    if !r.non_manifold_edges.is_empty() && model.repaired.is_some() {
+        ui.label(
+            "Turuncu kenarları modelleme programında kontrol edin. Bu kenarlar delik olmasa da sorun oluşturabilir.",
+        );
+    }
     issue(ui, r.flipped_edges.len(), "Yönü ters komşu kenar", FLIPPED_EDGE);
     issue(ui, r.inverted_shells(), "Ters dönmüş kabuk", OPEN_EDGE);
     let warn = [0.95, 0.8, 0.3, 1.0];
@@ -566,8 +582,7 @@ fn report_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 }
 
 fn repair_summary_ui(ui: &mut egui::Ui, s: &mesh_repair::Summary) {
-    if !s.changed() {
-        ui.weak("Onarım: değişiklik gerekmedi");
+    if !s.changed() && s.holes_left == 0 {
         return;
     }
     let lines = [
@@ -575,11 +590,13 @@ fn repair_summary_ui(ui: &mut egui::Ui, s: &mesh_repair::Summary) {
         ("Birleştirilen köşe", s.stitched_vertices),
         ("Yönü düzeltilen üçgen", s.flipped_triangles),
         ("Kapatılan delik", s.holes_filled),
+        ("Ayrılan dört yüzlü kenar", s.separated_edges),
+        ("Yeniden üçgenlenen ince yüz", s.retriangulated),
         ("Eklenen üçgen", s.added_triangles),
         ("Düzeltilen ters kabuk", s.inverted_shells_fixed),
         ("Kapatılamayan sınır", s.holes_left),
     ];
-    ui.weak("Onarım:");
+    ui.weak("Son onarım denemesi");
     for (label, n) in lines.into_iter().filter(|(_, n)| *n > 0) {
         ui.weak(format!("  {label}: {}", group(n)));
     }

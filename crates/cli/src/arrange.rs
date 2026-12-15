@@ -65,7 +65,7 @@ pub fn run(args: &Args) -> Result<()> {
     for (k, plate) in layout.plates.iter().enumerate() {
         let path = args.out.join(format!("tabla-{}.stl", k + 1));
         let file = File::create(&path).with_context(|| format!("{} yazılamadı", path.display()))?;
-        stl::write_binary(BufWriter::new(file), nesting::plate_triangles(&refs, plate).into_iter())?;
+        stl::write_binary(BufWriter::new(file), nesting::plate_triangles(&refs, plate))?;
         println!(
             "  Tabla {}: {} parça, en yüksek {:.1} mm → {}",
             k + 1,

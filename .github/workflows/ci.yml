@@ -130,3 +130,31 @@ jobs:
           files: |
             dist/hoylu-setup.exe
             dist/hoylu-setup-*.exe
+
+  # Only the published release can be discovered by the old client's updater.
+  verify-update:
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Upgrade a real v0.2.0 installation with hoylu update
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o previous-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/download/v0.2.0/hoylu-setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "v0.2.0 download failed" }
+          $p = Start-Process .\previous-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "v0.2.0 install failed" }
+          $env:Path = "$env:LOCALAPPDATA\Programs\Hoylu;$env:Path"
+          if ((hoylu --version) -ne 'hoylu 0.2.0') { throw "Unexpected starting version" }
+          $expected = 'hoylu ' + $env:GITHUB_REF_NAME.TrimStart('v')
+          # Allow GitHub's latest-release endpoint to refresh after publishing.
+          for ($i = 0; $i -lt 6; $i++) {
+            if ($i -gt 0) { Start-Sleep -Seconds 10 }
+            hoylu update
+            $version = hoylu --version
+            Write-Host "Installed $version"
+            if ($version -eq $expected) { break }
+          }
+          if ($version -ne $expected) { throw "Expected $expected, got $version" }
+          hoylu update
+          if ($LASTEXITCODE -ne 0) { throw "Second update check failed" }

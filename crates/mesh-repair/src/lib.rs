@@ -5,16 +5,19 @@
 //! 3. orient every connected patch consistently (the majority wins);
 //! 4. fill each closed hole: minimum-area triangulation, or a fan around the
 //!    centre for very long boundaries;
-//! 5. turn closed shells that face inwards the right way out.
+//! 5. retriangulate slivers and separate short four-face contacts;
+//! 6. turn closed shells that face inwards the right way out.
 //!
 //! Intersections between shells are left alone: pre-supported models are
 //! meant to overlap and resin slicers handle that.
+
+mod local;
 
 use std::collections::VecDeque;
 
 use mesh_core::glam::{DVec3, Vec3};
 use mesh_core::topology::{self, UnionFind};
-use mesh_core::{Mesh, analyze};
+use mesh_core::{Mesh, Report, analyze};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Above this many boundary vertices the O(n³) triangulation is replaced by a fan.
@@ -22,7 +25,7 @@ const MAX_TRIANGULATED_HOLE: usize = 400;
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Corners of open edges closer than this are merged, in mm. 0 disables stitching.
+    /// Tolerance for stitching and local seam corrections in mm. Zero disables both.
     pub stitch_tolerance: f32,
     pub fill_holes: bool,
 }
@@ -38,6 +41,8 @@ impl Default for Options {
 pub struct Summary {
     /// Triangles with a repeated corner, or the same corners as an earlier triangle.
     pub removed_triangles: usize,
+    pub separated_edges: usize,
+    pub retriangulated: usize,
     pub stitched_vertices: usize,
     pub flipped_triangles: usize,
     pub holes_filled: usize,
@@ -47,9 +52,34 @@ pub struct Summary {
     pub inverted_shells_fixed: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    AlreadyReady,
+    Repaired,
+    Partial,
+    Unresolved,
+}
+
 impl Summary {
     pub fn changed(&self) -> bool {
-        *self != Summary::default()
+        // A boundary left open is a finding, not a change to the mesh.
+        self.removed_triangles > 0
+            || self.separated_edges > 0
+            || self.retriangulated > 0
+            || self.stitched_vertices > 0
+            || self.flipped_triangles > 0
+            || self.holes_filled > 0
+            || self.added_triangles > 0
+            || self.inverted_shells_fixed > 0
+    }
+
+    pub fn outcome(&self, after: &Report) -> Outcome {
+        match (self.changed(), after.is_print_ready()) {
+            (false, true) => Outcome::AlreadyReady,
+            (true, true) => Outcome::Repaired,
+            (true, false) => Outcome::Partial,
+            (false, false) => Outcome::Unresolved,
+        }
     }
 }
 
@@ -65,6 +95,9 @@ pub fn repair(input: &Mesh, options: &Options) -> (Mesh, Summary) {
         let before = mesh.triangles.len();
         (summary.holes_filled, summary.holes_left) = fill_holes(&mut mesh);
         summary.added_triangles = mesh.triangles.len() - before;
+    }
+    if options.stitch_tolerance > 0.0 {
+        (summary.separated_edges, summary.retriangulated) = local::repair(&mut mesh, options.stitch_tolerance);
     }
     summary.inverted_shells_fixed = fix_inverted_shells(&mut mesh);
     compact(&mut mesh);
@@ -296,7 +329,7 @@ fn compact(mesh: &mut Mesh) {
 mod tests {
     use super::*;
     use mesh_core::primitives::cuboid;
-    use mesh_core::{Report, stl};
+    use mesh_core::stl;
 
     fn repaired(mesh: &Mesh) -> (Mesh, Summary, Report) {
         let (fixed, summary) = repair(mesh, &Options::default());
@@ -333,10 +366,67 @@ mod tests {
 
     #[test]
     fn clean_mesh_is_left_unchanged() {
-        let (fixed, summary, _) = repaired(&unit_cube());
+        let (fixed, summary, report) = repaired(&unit_cube());
+        assert_eq!(summary.outcome(&report), Outcome::AlreadyReady);
         assert!(!summary.changed());
         let same: Vec<_> = unit_cube().iter_triangles().collect();
         assert_eq!(fixed.iter_triangles().collect::<Vec<_>>(), same);
+    }
+
+    #[test]
+    fn reports_unresolved_shared_edge_even_when_there_are_no_holes() {
+        let a = unit_cube();
+        let b = cuboid(Vec3::new(1.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 1.0));
+        let mut soup: Vec<_> = a.iter_triangles().chain(b.iter_triangles()).collect();
+        let (_, summary, report) = repaired(&Mesh::from_triangles(&soup));
+        assert!(report.holes.is_empty());
+        assert_eq!(report.non_manifold_edges.len(), 1);
+        assert_eq!(summary.outcome(&report), Outcome::Unresolved);
+
+        let mut damaged = cuboid(Vec3::splat(3.0), Vec3::splat(4.0));
+        damaged.triangles.pop();
+        soup.extend(damaged.iter_triangles());
+        let (_, summary, report) = repaired(&Mesh::from_triangles(&soup));
+        assert_eq!(summary.holes_filled, 1);
+        assert_eq!(summary.outcome(&report), Outcome::Partial);
+    }
+
+    #[test]
+    fn short_contacts_stay_separate_after_stl_round_trip() {
+        let a = cuboid(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.05));
+        let b = cuboid(Vec3::new(1.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 0.05));
+        let input = Mesh::from_triangles(&a.iter_triangles().chain(b.iter_triangles()).collect::<Vec<_>>());
+        let (mesh, summary, report) = repaired(&input);
+        assert_eq!(summary.separated_edges, 1);
+        assert!(report.is_print_ready());
+        assert_eq!(mesh.bounds(), input.bounds());
+        let mut bytes = Vec::new();
+        stl::write_binary(&mut bytes, mesh.iter_triangles()).unwrap();
+        let saved = Mesh::from_triangles(&stl::parse(&bytes).unwrap());
+        assert!(analyze(&saved).is_print_ready());
+        assert!(!repaired(&saved).1.changed());
+        let (_, disabled) = repair(&input, &Options { stitch_tolerance: 0.0, ..Options::default() });
+        assert!(!disabled.changed());
+    }
+
+    #[test]
+    fn collinear_split_is_retriangulated_without_opening_a_hole() {
+        let mut m = cuboid(Vec3::ZERO, Vec3::splat(0.005));
+        let [a, b, c] = m.triangles[0];
+        let v = m.positions.len() as u32;
+        m.positions.push((m.positions[a as usize] + m.positions[b as usize]) * 0.5);
+        m.triangles[0] = [a, v, c];
+        m.triangles.extend([[v, b, c], [a, b, v]]);
+        let (_, summary, report) = repaired(&m);
+        assert_eq!(summary.retriangulated, 1);
+        assert!(report.degenerate_triangles.is_empty());
+        assert!(report.is_print_ready());
+    }
+
+    #[test]
+    fn unfilled_boundaries_alone_do_not_count_as_edits() {
+        let summary = Summary { holes_left: 1, ..Summary::default() };
+        assert!(!summary.changed());
     }
 
     #[test]
@@ -345,6 +435,7 @@ mod tests {
         m.triangles.remove(4);
         let (_, summary, report) = repaired(&m);
         assert!(report.is_print_ready());
+        assert_eq!(summary.outcome(&report), Outcome::Repaired);
         assert_eq!((summary.holes_filled, summary.added_triangles), (1, 1));
         assert!((volume(&report) - 1.0).abs() < 1e-9);
     }

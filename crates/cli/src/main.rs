@@ -6,6 +6,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mesh_core::{Mesh, Report, analyze, stl};
+use mesh_repair::Outcome;
 
 mod arrange;
 #[cfg(windows)]
@@ -145,21 +146,26 @@ fn repair_file(input: &Path, output: &Path, options: &mesh_repair::Options) -> R
     let start = Instant::now();
     let (fixed, summary) = mesh_repair::repair(&mesh, options);
     let repair_ms = start.elapsed().as_millis();
-    print_summary(&summary);
+    let after = analyze(&fixed);
+    print_summary(&summary, &after);
 
     let file = File::create(output).with_context(|| format!("{} yazılamadı", output.display()))?;
     stl::write_binary(BufWriter::new(file), fixed.iter_triangles())?;
     println!();
-    print_report(output, &analyze(&fixed));
+    print_report(output, &after);
     println!("  (onarım {repair_ms} ms)");
     Ok(())
 }
 
-fn print_summary(s: &mesh_repair::Summary) {
-    println!("Onarım:");
-    if !s.changed() {
-        println!("  Değişiklik gerekmedi");
-        return;
+fn print_summary(s: &mesh_repair::Summary, after: &Report) {
+    match s.outcome(after) {
+        Outcome::AlreadyReady => println!("Onarım gerekmiyor."),
+        Outcome::Repaired => println!("Onarım tamamlandı."),
+        Outcome::Partial => println!("Kısmen onarıldı. Sorunlar devam ediyor."),
+        Outcome::Unresolved => println!("Otomatik onarım yapılamadı. Sorunlar devam ediyor."),
+    }
+    if !after.non_manifold_edges.is_empty() {
+        println!("  Üç veya daha fazla yüzün paylaştığı kenarları modelleme programında kontrol edin.");
     }
     let line = |label: &str, n: usize| {
         if n > 0 {
@@ -170,6 +176,8 @@ fn print_summary(s: &mesh_repair::Summary) {
     line("Birleştirilen köşe (çatlak)", s.stitched_vertices);
     line("Yönü düzeltilen üçgen", s.flipped_triangles);
     line("Kapatılan delik", s.holes_filled);
+    line("Ayrılan dört yüzlü kenar", s.separated_edges);
+    line("Yeniden üçgenlenen ince yüz", s.retriangulated);
     line("Eklenen üçgen", s.added_triangles);
     line("Düzeltilen ters kabuk", s.inverted_shells_fixed);
     line("Kapatılamayan sınır", s.holes_left);

@@ -279,8 +279,8 @@ impl HoyluApp {
         for (k, plate) in result.layout.plates.iter().enumerate() {
             let path = unique_path(&dir, &format!("tabla-{}", k + 1));
             let triangles = nesting::plate_triangles(&meshes, plate);
-            let written = std::fs::File::create(&path)
-                .and_then(|f| stl::write_binary(std::io::BufWriter::new(f), triangles.into_iter()));
+            let written =
+                std::fs::File::create(&path).and_then(|f| stl::write_binary(std::io::BufWriter::new(f), triangles));
             match written {
                 Ok(()) => saved.push(path),
                 Err(e) => self.errors.push(format!("{}: {e}", path.display())),
