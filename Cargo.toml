@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.88"
@@ -11,6 +11,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 mesh-core = { path = "crates/mesh-core" }
 mesh-repair = { path = "crates/mesh-repair" }
+nesting = { path = "crates/nesting" }
 raster = { path = "crates/raster" }
 
 anyhow = "1.0.105"

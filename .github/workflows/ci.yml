@@ -37,7 +37,7 @@ jobs:
           $dll = "$PWD\target\release\hoylu_thumbnailer.dll"
           $p = Start-Process regsvr32.exe -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "regsvr32 failed: $($p.ExitCode)" }
-          .\target\release\hoylu-cli.exe shell-thumb testdata\destekli.stl thumb.png
+          .\target\release\hoylu.exe shell-thumb testdata\destekli.stl thumb.png
           if ($LASTEXITCODE -ne 0) { throw "shell-thumb failed" }
       - uses: actions/upload-artifact@v4
         with:
@@ -74,14 +74,37 @@ jobs:
         with:
           name: windows
           path: dist
-      - name: Silent install and render
+      - name: Install v0.1.0 to test migration from the old executable names
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o previous-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/download/v0.1.0/hoylu-setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "v0.1.0 download failed" }
+          $p = Start-Process .\previous-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "previous installer failed: $($p.ExitCode)" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\Hoylu\hoylu-cli.exe")) { throw "v0.1.0 missing" }
+      - name: Silent install, then check what it set up
         shell: pwsh
         run: |
           $p = Start-Process dist\hoylu-setup.exe -ArgumentList '/S' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer failed: $($p.ExitCode)" }
           $dir = "$env:LOCALAPPDATA\Programs\Hoylu"
           Get-ChildItem $dir
-          & "$dir\hoylu-cli.exe" shell-thumb testdata\destekli.stl installed-thumb.png
+          foreach ($f in 'hoylu.exe', 'hoylu-app.exe', 'hoylu_thumbnailer.dll') {
+            if (-not (Test-Path "$dir\$f")) { throw "$f missing" }
+          }
+          if (Test-Path "$dir\hoylu-cli.exe") { throw "0.1 leftover hoylu-cli.exe not removed" }
+          $path = (Get-ItemProperty HKCU:\Environment).Path
+          if (-not ($path -split ';' -contains $dir)) { throw "install folder not in user PATH: $path" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\SendTo\Hoylu ile tablaya diz.lnk")) { throw "Send to shortcut missing" }
+          $version = & "$dir\hoylu.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^hoylu (\d+\.\d+\.\d+)$') { throw "Invalid version: $version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne ($version -replace '^hoylu ', 'v')) { throw "Tag mismatch: $version" }
+          & "$dir\hoylu.exe" update
+          if ($LASTEXITCODE -ne 0) { throw "update failed" }
+          & "$dir\hoylu.exe" arrange testdata\destekli.stl:6 --plate 120x80 --out plates
+          if ($LASTEXITCODE -ne 0) { throw "arrange failed" }
+          if ((Get-ChildItem plates\tabla-*.stl).Count -ne 3) { throw "Expected three plates" }
+          & "$dir\hoylu.exe" shell-thumb testdata\destekli.stl installed-thumb.png
           if ($LASTEXITCODE -ne 0) { throw "shell-thumb failed" }
       - uses: actions/upload-artifact@v4
         with:
@@ -102,6 +125,8 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
+          make_latest: true
           files: |
             dist/hoylu-setup.exe
             dist/hoylu-setup-*.exe

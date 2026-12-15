@@ -1,16 +1,19 @@
+mod arrange;
+
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, StrokeKind};
 use eframe::egui_wgpu;
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use mesh_core::{Aabb, Mesh, Report, analyze, stl};
 use serde::{Deserialize, Serialize};
 
 use crate::camera::OrbitCamera;
-use crate::scene::{DrawModel, LineVertex, ModelId, SceneCallback, SceneResources};
+use crate::scene::{Draw, DrawKind, LineVertex, ModelId, SceneCallback, SceneResources};
 
 const PALETTE: [[f32; 4]; 4] =
     [[0.55, 0.62, 0.72, 1.0], [0.78, 0.68, 0.52, 1.0], [0.55, 0.72, 0.60, 1.0], [0.68, 0.60, 0.78, 1.0]];
@@ -27,19 +30,38 @@ struct Settings {
     plate_mm: [f32; 3],
     show_plate: bool,
     show_defects: bool,
+    /// Minimum distance between parts when arranging, mm.
+    gap_mm: f32,
+    /// Minimum distance from parts to the plate edge, mm.
+    margin_mm: f32,
+    /// Rotation steps around Z when arranging: 1, 4 (90°) or 8 (45°).
+    rotation_steps: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { plate_mm: [200.0, 125.0, 200.0], show_plate: true, show_defects: true }
+        Settings {
+            plate_mm: [200.0, 125.0, 200.0],
+            show_plate: true,
+            show_defects: true,
+            gap_mm: 2.0,
+            margin_mm: 2.0,
+            rotation_steps: 4,
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    View,
+    Arrange,
 }
 
 struct Model {
     id: ModelId,
     name: String,
     path: PathBuf,
-    mesh: Mesh,
+    mesh: Arc<Mesh>,
     report: Report,
     visible: bool,
     color: [f32; 4],
@@ -47,12 +69,17 @@ struct Model {
     repairing: bool,
     /// Set once the model has been repaired in this session.
     repaired: Option<mesh_repair::Summary>,
+    /// Bumped whenever the mesh changes, so stale plate layouts are noticed.
+    generation: u32,
+    /// Copies to place when arranging.
+    count: usize,
 }
 
 /// Results of background work.
 enum Message {
     Loaded { path: PathBuf, result: Result<(Mesh, Report), String>, elapsed: Duration },
     Repaired { id: ModelId, mesh: Mesh, report: Report, summary: mesh_repair::Summary },
+    Arranged(arrange::Arranged),
 }
 
 enum Action {
@@ -73,6 +100,8 @@ pub struct HoyluApp {
     gpu: egui_wgpu::RenderState,
     uploaded_plate: Option<[f32; 3]>,
     screenshot: Option<Screenshot>,
+    mode: Mode,
+    arrange: arrange::State,
 }
 
 /// Saves one frame to a PNG once loading has settled, then quits
@@ -83,7 +112,13 @@ struct Screenshot {
 }
 
 impl HoyluApp {
-    pub fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>, screenshot: Option<PathBuf>) -> anyhow::Result<Self> {
+    /// `arrange` starts in plate layout mode and lays out `files` once they are loaded.
+    pub fn new(
+        cc: &eframe::CreationContext,
+        files: Vec<PathBuf>,
+        arrange: bool,
+        screenshot: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let gpu = cc.wgpu_render_state.clone().context("wgpu başlatılamadı")?;
         SceneResources::install(&gpu);
         let (tx, rx) = channel();
@@ -99,6 +134,8 @@ impl HoyluApp {
             gpu,
             uploaded_plate: None,
             screenshot: screenshot.map(|path| Screenshot { path, settled_frames: 0 }),
+            mode: if arrange { Mode::Arrange } else { Mode::View },
+            arrange: arrange::State { auto_start: arrange && !files.is_empty(), ..Default::default() },
         };
         app.fit_view();
         app.open(files, &cc.egui_ctx);
@@ -140,13 +177,15 @@ impl HoyluApp {
                                 id,
                                 name: file_name(&path),
                                 path,
-                                mesh,
+                                mesh: Arc::new(mesh),
                                 report,
                                 visible: true,
                                 color: PALETTE[id as usize % PALETTE.len()],
                                 load_time: elapsed,
                                 repairing: false,
                                 repaired: None,
+                                generation: 0,
+                                count: 1,
                             });
                             self.fit_view();
                         }
@@ -157,10 +196,16 @@ impl HoyluApp {
                     // The model may have been removed while it was being repaired.
                     let Some(model) = self.models.iter_mut().find(|m| m.id == id) else { continue };
                     SceneResources::upload_mesh(&self.gpu, id, &mesh, &defect_lines(&mesh, &report));
-                    model.mesh = mesh;
+                    model.mesh = Arc::new(mesh);
                     model.report = report;
                     model.repairing = false;
                     model.repaired = Some(summary);
+                    model.generation += 1;
+                }
+                Message::Arranged(arranged) => {
+                    self.arrange.running = false;
+                    self.arrange.result = Some(arranged);
+                    self.fit_view();
                 }
             }
         }
@@ -169,7 +214,7 @@ impl HoyluApp {
     fn start_repair(&mut self, id: ModelId, ctx: &egui::Context) {
         let Some(model) = self.models.iter_mut().find(|m| m.id == id) else { return };
         model.repairing = true;
-        let (mesh, tx, ctx) = (model.mesh.clone(), self.tx.clone(), ctx.clone());
+        let (mesh, tx, ctx) = (Arc::clone(&model.mesh), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let (mesh, summary) = mesh_repair::repair(&mesh, &mesh_repair::Options::default());
             let report = analyze(&mesh);
@@ -195,8 +240,9 @@ impl HoyluApp {
     }
 
     fn take_screenshot(&mut self, ctx: &egui::Context) {
+        let busy = !self.loading.is_empty() || self.arrange.running || self.arrange.auto_start;
         let Some(shot) = &mut self.screenshot else { return };
-        shot.settled_frames = if self.loading.is_empty() { shot.settled_frames + 1 } else { 0 };
+        shot.settled_frames = if busy { 0 } else { shot.settled_frames + 1 };
         ctx.request_repaint();
         if shot.settled_frames == 10 {
             let (path, ctx2) = (shot.path.clone(), ctx.clone());
@@ -225,12 +271,40 @@ impl HoyluApp {
     }
 
     fn fit_view(&mut self) {
+        if self.mode == Mode::Arrange {
+            self.camera.fit(self.arranged_bounds());
+            return;
+        }
         let models = self.models_bounds();
         self.camera.fit(if models.is_empty() { self.plate_bounds() } else { models });
     }
 
+    fn draws(&self) -> Vec<Draw> {
+        if self.mode == Mode::Arrange {
+            return self.arranged_draws();
+        }
+        let mut draws = Vec::new();
+        if self.settings.show_plate {
+            draws.push(Draw { kind: DrawKind::Plate, transform: Mat4::IDENTITY, color: [1.0; 4] });
+        }
+        for m in self.models.iter().filter(|m| m.visible) {
+            draws.push(Draw { kind: DrawKind::Mesh(m.id), transform: Mat4::IDENTITY, color: m.color });
+            if self.settings.show_defects {
+                draws.push(Draw { kind: DrawKind::Defects(m.id), transform: Mat4::IDENTITY, color: m.color });
+            }
+        }
+        draws
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let before = self.mode;
+            ui.selectable_value(&mut self.mode, Mode::View, "Görüntüle");
+            ui.selectable_value(&mut self.mode, Mode::Arrange, "Tabla dizimi");
+            if self.mode != before {
+                self.fit_view();
+            }
+            ui.separator();
             if ui.button("📂 STL Aç…").clicked()
                 && let Some(files) = rfd::FileDialog::new().add_filter("STL", &["stl", "STL"]).pick_files()
             {
@@ -259,6 +333,10 @@ impl HoyluApp {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        if self.mode == Mode::Arrange {
+            self.arrange_panel(ui);
+            return;
+        }
         let mut remove = None;
         let mut actions = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -351,20 +429,14 @@ impl HoyluApp {
             if dark { Color32::from_rgb(30, 32, 36) } else { Color32::from_rgb(222, 226, 231) },
         );
 
-        let radius = self.models_bounds().union(self.plate_bounds()).size().length() * 0.5;
-        let callback = SceneCallback {
-            view_proj: self.camera.view_proj(rect.aspect_ratio(), radius),
-            eye: self.camera.eye(),
-            light: self.camera.light(),
-            models: self
-                .models
-                .iter()
-                .filter(|m| m.visible)
-                .map(|m| DrawModel { id: m.id, color: m.color, show_defects: self.settings.show_defects })
-                .collect(),
-            show_plate: self.settings.show_plate,
-        };
+        let scene = self.models_bounds().union(self.plate_bounds()).union(self.arranged_bounds());
+        let view_proj = self.camera.view_proj(rect.aspect_ratio(), scene.size().length() * 0.5);
+        let callback =
+            SceneCallback { view_proj, eye: self.camera.eye(), light: self.camera.light(), draws: self.draws() };
         painter.add(egui_wgpu::Callback::new_paint_callback(rect, callback));
+        if self.mode == Mode::Arrange {
+            self.plate_labels(&painter, rect, view_proj, ui.visuals().strong_text_color());
+        }
 
         if self.models.is_empty() && self.loading.is_empty() {
             painter.text(
@@ -389,6 +461,11 @@ impl HoyluApp {
 impl eframe::App for HoyluApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+        if self.arrange.auto_start && self.loading.is_empty() {
+            self.arrange.auto_start = false;
+            let ctx = ui.ctx().clone();
+            self.start_arrange(&ctx);
+        }
         let dropped: Vec<PathBuf> =
             ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| is_stl(p)).collect());
         if !dropped.is_empty() {

@@ -7,10 +7,11 @@ struct Camera {
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 
-struct Model {
+struct Draw {
+    transform: mat4x4<f32>,
     color: vec4<f32>,
 };
-@group(1) @binding(0) var<uniform> model: Model;
+@group(1) @binding(0) var<uniform> draw: Draw;
 
 fn encode(c: vec3<f32>) -> vec3<f32> {
     if (camera.params.x > 0.5) {
@@ -27,8 +28,9 @@ struct MeshOut {
 @vertex
 fn vs_mesh(@location(0) pos: vec3<f32>) -> MeshOut {
     var out: MeshOut;
-    out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
-    out.world = pos;
+    let world = draw.transform * vec4<f32>(pos, 1.0);
+    out.clip = camera.view_proj * world;
+    out.world = world.xyz;
     return out;
 }
 
@@ -44,7 +46,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let diffuse = max(dot(n, l), 0.0);
     let spec = pow(max(dot(n, normalize(l + v)), 0.0), 40.0) * 0.2;
     // A visible back face means we are looking inside a part: a hole or a flipped triangle.
-    var base = model.color.rgb;
+    var base = draw.color.rgb;
     if (!front) {
         base = vec3<f32>(0.75, 0.22, 0.2);
     }
@@ -60,7 +62,7 @@ struct LineOut {
 @vertex
 fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> LineOut {
     var out: LineOut;
-    out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
+    out.clip = camera.view_proj * draw.transform * vec4<f32>(pos, 1.0);
     out.color = color;
     return out;
 }

@@ -1,0 +1,11 @@
+[package]
+name = "nesting"
+description = "Automatic plate layout for flat, pre-supported resin parts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+rayon.workspace = true

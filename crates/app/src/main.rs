@@ -5,13 +5,23 @@ mod app;
 mod camera;
 mod scene;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
-    // Files passed on the command line, e.g. from Explorer's "Open with".
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // Files or folders from the command line, e.g. Explorer's "Open with" or
+    // "Send to". `--arrange` opens plate layout mode and lays them out.
+    let mut arrange = false;
+    let mut files = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--arrange" {
+            arrange = true;
+        } else {
+            let path = PathBuf::from(arg);
+            if path.is_dir() { files.extend(stl_files_in(&path)) } else { files.push(path) }
+        }
+    }
     let screenshot = std::env::var_os("HOYLU_SCREENSHOT").map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -22,5 +32,21 @@ fn main() -> eframe::Result {
         depth_buffer: scene::DEPTH_BITS,
         ..Default::default()
     };
-    eframe::run_native("Hoylu", options, Box::new(move |cc| Ok(Box::new(app::HoyluApp::new(cc, files, screenshot)?))))
+    eframe::run_native(
+        "Hoylu",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::HoyluApp::new(cc, files, arrange, screenshot)?))),
+    )
+}
+
+fn stl_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl")))
+        .collect();
+    files.sort();
+    files
 }

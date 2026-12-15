@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "hoylu-cli"
+name = "hoylu"
 path = "src/main.rs"
 
 [dependencies]
@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 mesh-core.workspace = true
 mesh-repair.workspace = true
+nesting.workspace = true
 png.workspace = true
 raster.workspace = true
 serde_json.workspace = true
@@ -29,4 +30,5 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ] }

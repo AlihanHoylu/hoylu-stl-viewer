@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "hoylu"
+name = "hoylu-app"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,6 +17,7 @@ eframe.workspace = true
 glam.workspace = true
 mesh-core.workspace = true
 mesh-repair.workspace = true
+nesting.workspace = true
 rfd.workspace = true
 serde.workspace = true
 png.workspace = true

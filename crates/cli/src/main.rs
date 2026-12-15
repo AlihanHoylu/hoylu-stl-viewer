@@ -7,14 +7,22 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use mesh_core::{Mesh, Report, analyze, stl};
 
+mod arrange;
 #[cfg(windows)]
 mod shell;
+mod update;
+#[cfg(windows)]
+mod winpath;
 
+/// `hoylu` alone opens the app; `hoylu model.stl` opens it with files.
 #[derive(Parser)]
-#[command(name = "hoylu-cli", version, about = "STL analiz ve önizleme araçları")]
+#[command(name = "hoylu", version, about = "Reçine baskı için STL görüntüleme, onarım ve tabla dizimi")]
+#[command(args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// Uygulamada açılacak STL dosyaları.
+    files: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -37,6 +45,10 @@ enum Command {
         #[arg(long)]
         no_fill: bool,
     },
+    /// Parçaları tablaya dizer ve her tablayı ayrı STL olarak kaydeder.
+    Arrange(arrange::Args),
+    /// Yeni sürüm varsa indirip kurar.
+    Update,
     /// Dosya simgesinde görünecek önizlemeyi PNG olarak kaydeder.
     Thumb {
         input: PathBuf,
@@ -52,10 +64,20 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         size: u32,
     },
+    /// (Kurulum için) Klasörü kullanıcının PATH'ine ekler.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PathAdd { dir: PathBuf },
+    /// (Kaldırma için) Klasörü kullanıcının PATH'inden çıkarır.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PathRemove { dir: PathBuf },
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let Some(command) = cli.command else { return open_app(&cli.files) };
+    match command {
         Command::Analyze { files, json } => {
             for path in &files {
                 analyze_file(path, json)?;
@@ -65,6 +87,8 @@ fn main() -> Result<()> {
             let options = mesh_repair::Options { stitch_tolerance: tolerance, fill_holes: !no_fill };
             repair_file(&input, &output, &options)?;
         }
+        Command::Arrange(args) => arrange::run(&args)?,
+        Command::Update => update::run()?,
         Command::Thumb { input, output, size } => {
             let start = Instant::now();
             let file = File::open(&input).with_context(|| format!("{} açılamadı", input.display()))?;
@@ -78,7 +102,19 @@ fn main() -> Result<()> {
             write_png(&output, &image)?;
             println!("{} → {} (Explorer eklentisi üzerinden)", input.display(), output.display());
         }
+        #[cfg(windows)]
+        Command::PathAdd { dir } => winpath::add(&dir)?,
+        #[cfg(windows)]
+        Command::PathRemove { dir } => winpath::remove(&dir)?,
     }
+    Ok(())
+}
+
+/// Starts the desktop app installed next to this program.
+fn open_app(files: &[PathBuf]) -> Result<()> {
+    let name = if cfg!(windows) { "hoylu-app.exe" } else { "hoylu-app" };
+    let app = std::env::current_exe()?.with_file_name(name);
+    std::process::Command::new(&app).args(files).spawn().with_context(|| format!("{} başlatılamadı", app.display()))?;
     Ok(())
 }
 
@@ -158,7 +194,7 @@ fn report_json(path: &Path, r: &Report) -> serde_json::Value {
     })
 }
 
-fn print_report(path: &Path, r: &Report) {
+pub(crate) fn print_report(path: &Path, r: &Report) {
     let size = r.bounds.size();
     println!("{}", path.display());
     println!("  Üçgen: {}   Köşe: {}   Kabuk: {}", group(r.triangles), group(r.vertices), group(r.shells.len()));
@@ -192,7 +228,7 @@ fn print_report(path: &Path, r: &Report) {
 }
 
 /// 1234567 → "1.234.567"
-fn group(n: usize) -> String {
+pub(crate) fn group(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, ch) in digits.chars().enumerate() {

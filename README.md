@@ -6,7 +6,8 @@ Reçine (MSLA) baskı için açık kaynak STL görüntüleyici ve hazırlık ara
 - Açık yüzey (delik), manifold olmayan kenar, ters yüz, ters kabuk tespiti
 - Onarım: çatlak dikme, yön düzeltme, delik kapatma, ters kabuk düzeltme
 - Windows Gezgini'nde `.stl` dosya simgelerinde önizleme (GPU'suz, ~270 KB'lık eklenti)
-- Planlanan: birden fazla parçayı tablaya otomatik dizme
+- Tabla dizimi: parçaları adetleriyle, birbirine değmeden tablalara dizer; her tabla ayrı STL
+- `hoylu update` ile tek komutla güncelleme
 
 Desteklenmiş (pre-supported) dosyalar için tasarlandı: destekler, taban ve model ayrı kabuklar olarak sayılır ve kabukların birbirine girmesi hata sayılmaz.
 
@@ -15,14 +16,32 @@ Desteklenmiş (pre-supported) dosyalar için tasarlandı: destekler, taban ve mo
 Komut İstemi'nde (cmd) tek satır; yönetici izni gerekmez, sessiz kurar:
 
 ```bat
-curl -L -o %TEMP%\hoylu-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe && %TEMP%\hoylu-setup.exe /S
+curl.exe -fsSL --retry 3 -o "%TEMP%\hoylu-setup.exe" https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe && start "" /wait "%TEMP%\hoylu-setup.exe" /S
+```
+
+Kurulumdan sonra yeni bir Komut İstemi açın. `hoylu --version` kurulu sürümü gösterir, `hoylu` uygulamayı açar. v0.1.0 kullanıyorsanız önce yukarıdaki komutu çalıştırın. Sonraki güncellemeler için:
+
+```bat
+hoylu update
 ```
 
 PowerShell'de `curl` başka bir komutun takma adı olduğu için `curl.exe` yazın:
 
 ```powershell
-curl.exe -L -o $env:TEMP\hoylu-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe; & $env:TEMP\hoylu-setup.exe /S
+$setup = Join-Path $env:TEMP 'hoylu-setup.exe'
+curl.exe -fsSL --retry 3 -o $setup https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe
+if ($LASTEXITCODE -eq 0) { Start-Process -FilePath $setup -ArgumentList '/S' -Wait }
 ```
+
+## Tabla dizimi
+
+Uygulamada üstteki **Tabla dizimi** sekmesinde her model için adet, tabla ölçüsü (X × Y × Z), parçalar arası boşluk ve kenar payı ayarlanır. **Diz** parçaları birbirine değmeden yerleştirir; sığmayanlar için yeni tablalar açılır ve yan yana çizilir. Yüksek parçalar aynı tablada toplanır, çünkü reçine baskıda süreyi tabladaki en yüksek parça belirler. **Tablaları STL olarak kaydet…** her tablayı ayrı bir dosyaya (`tabla-1.stl`, `tabla-2.stl` …) yazar.
+
+Gezgin'den:
+- STL dosyalarını seçip sağ tık → **Gönder → Hoylu ile tablaya diz**
+- Bir klasöre ya da klasörün boş yerine sağ tık → **Hoylu ile tablaya diz** (klasördeki tüm STL'ler)
+
+Windows 11'de bunlar sağ tık menüsünde **Daha fazla seçenek göster** altındadır.
 
 ## Durum
 
@@ -33,7 +52,7 @@ curl.exe -L -o $env:TEMP\hoylu-setup.exe https://github.com/AlihanHoylu/hoylu-st
 | 2 | Gezgin simge önizlemesi | ✔ (Windows'ta denenecek) |
 | 3 | Açık yüzey analizi | ✔ |
 | 4 | Onarım | ✔ |
-| 5 | Otomatik tabla dizimi | — |
+| 5 | Otomatik tabla dizimi | ✔ |
 
 ## Geliştirme (macOS)
 
@@ -44,6 +63,7 @@ cargo test --workspace                       # çekirdek testleri
 cargo run -p app --release -- model.stl      # uygulamayı Mac'te çalıştır
 cargo run -p cli --release -- analyze model.stl
 cargo run -p cli --release -- repair model.stl onarilmis.stl
+cargo run -p cli --release -- arrange parca.stl:6 diger.stl:3 --plate 218x123 --gap 2 --out tablalar
 cargo run -p cli --release -- thumb model.stl simge.png   # Gezgin simgesiyle aynı çizim
 ```
 
@@ -59,8 +79,8 @@ scripts/build-win.sh
 
 | Dosya | Açıklama |
 |---|---|
-| `hoylu.exe` | Masaüstü uygulaması |
-| `hoylu-cli.exe` | Komut satırı aracı |
+| `hoylu-app.exe` | Masaüstü uygulaması |
+| `hoylu.exe` | Komut satırı aracı (`hoylu`, `hoylu update`, `hoylu arrange` …) |
 | `hoylu_thumbnailer.dll` | Gezgin simge eklentisi |
 | `hoylu-setup-<sürüm>.exe` | Kurulum paketi. Yönetici izni istemez, kullanıcı için kurar. |
 
@@ -90,10 +110,11 @@ Simgeler Gezgini'nin Orta, Büyük ve Çok büyük simge görünümlerinde gör�
 crates/
   mesh-core/    STL okuma/yazma, köşe birleştirme, kenar topolojisi ve analiz
   mesh-repair/  onarım (temizlik, çatlak dikme, yön, delik kapatma)
+  nesting/      tabla dizimi (izdüşüm ızgarası, en alt-sol yerleşim, yüksekliğe göre gruplama)
   raster/       CPU rasterizer (simge ve PNG önizleme)
   thumbnailer/  Windows COM simge eklentisi (IThumbnailProvider + IInitializeWithStream)
   app/          eframe (egui + wgpu) masaüstü uygulaması
-  cli/          analyze, repair, thumb, shell-thumb (Windows) komutları
+  cli/          `hoylu` komutu: analyze, repair, arrange, update, thumb, shell-thumb (Windows)
 docker/         Windows çapraz derleme imajı
 installer/      NSIS kurulum betiği
 scripts/        derleme, Windows'a gönderme ve Windows yardımcı betikleri

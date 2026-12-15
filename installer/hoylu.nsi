@@ -1,5 +1,6 @@
 ; Per-user installer: no administrator rights needed.
 ; Built by scripts/build-win.sh:  makensis -DVERSION=x.y.z installer/hoylu.nsi
+; Silent install, as used by `hoylu update`:  hoylu-setup.exe /S
 
 Unicode true
 !include x64.nsh
@@ -8,7 +9,12 @@ Unicode true
   !define VERSION "0.0.0"
 !endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Hoylu"
+!define APP "hoylu-app.exe"
+!define CLI "hoylu.exe"
 !define DLL "hoylu_thumbnailer.dll"
+!define VERB_NAME "Hoylu ile tablaya diz"
+!define FOLDER_VERB "Software\Classes\Directory\shell\HoyluArrange"
+!define BACKGROUND_VERB "Software\Classes\Directory\Background\shell\HoyluArrange"
 
 Name "Hoylu ${VERSION}"
 OutFile "..\dist\hoylu-setup-${VERSION}.exe"
@@ -31,36 +37,58 @@ UninstPage instfiles
   ${EnableX64FSRedirection}
 !macroend
 
+; A running program or a loaded shell extension can be renamed but not
+; overwritten, so the old file is moved aside first. `hoylu update` relies on
+; this: it is itself running while the installer replaces it.
+!macro Replace FILE
+  Delete "$INSTDIR\${FILE}.old"
+  Rename "$INSTDIR\${FILE}" "$INSTDIR\${FILE}.old"
+  File "..\dist\${FILE}"
+  Delete "$INSTDIR\${FILE}.old"
+!macroend
+
 Section
   SetRegView 64
   SetOutPath "$INSTDIR"
-
-  ; The shell may still have the old handler loaded; a loaded DLL can be
-  ; renamed but not overwritten.
-  Delete "$INSTDIR\${DLL}.old"
-  Rename "$INSTDIR\${DLL}" "$INSTDIR\${DLL}.old"
-  Delete /REBOOTOK "$INSTDIR\${DLL}.old"
-
-  File "..\dist\hoylu.exe"
-  File "..\dist\hoylu-cli.exe"
-  File "..\dist\${DLL}"
+  !insertmacro Replace "${APP}"
+  !insertmacro Replace "${CLI}"
+  !insertmacro Replace "${DLL}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; Left behind by 0.1.x, when the app itself was hoylu.exe.
+  Delete "$INSTDIR\hoylu-cli.exe"
+  DeleteRegKey HKCU "Software\Classes\Applications\hoylu.exe"
+  DeleteRegKey HKCU "Software\Classes\.stl\OpenWithList\hoylu.exe"
 
   !insertmacro Regsvr32 '"$INSTDIR\${DLL}"'
   StrCmp $0 0 +2
     MessageBox MB_ICONEXCLAMATION "Dosya simgesi eklentisi kaydedilemedi (kod $0)." /SD IDOK
 
-  ; "Open with" entry for .stl files.
-  WriteRegStr HKCU "Software\Classes\Applications\hoylu.exe" "FriendlyAppName" "Hoylu"
-  WriteRegStr HKCU "Software\Classes\Applications\hoylu.exe\SupportedTypes" ".stl" ""
-  WriteRegStr HKCU "Software\Classes\Applications\hoylu.exe\shell\open\command" "" '"$INSTDIR\hoylu.exe" "%1"'
-  WriteRegStr HKCU "Software\Classes\.stl\OpenWithList\hoylu.exe" "" ""
+  ; `hoylu` in terminals opened from now on.
+  nsExec::Exec '"$INSTDIR\${CLI}" path-add "$INSTDIR"'
+  Pop $0
 
-  CreateShortcut "$SMPROGRAMS\Hoylu.lnk" "$INSTDIR\hoylu.exe"
+  ; "Open with" for .stl files.
+  WriteRegStr HKCU "Software\Classes\Applications\${APP}" "FriendlyAppName" "Hoylu"
+  WriteRegStr HKCU "Software\Classes\Applications\${APP}\SupportedTypes" ".stl" ""
+  WriteRegStr HKCU "Software\Classes\Applications\${APP}\shell\open\command" "" '"$INSTDIR\${APP}" "%1"'
+  WriteRegStr HKCU "Software\Classes\.stl\OpenWithList\${APP}" "" ""
+
+  ; Plate layout from Explorer: "Send to" passes every selected file to one
+  ; window; the folder verbs lay out all STL files in a folder.
+  CreateShortcut "$SENDTO\${VERB_NAME}.lnk" "$INSTDIR\${APP}" "--arrange" "$INSTDIR\${APP}"
+  WriteRegStr HKCU "${FOLDER_VERB}" "" "${VERB_NAME}"
+  WriteRegStr HKCU "${FOLDER_VERB}" "Icon" "$INSTDIR\${APP}"
+  WriteRegStr HKCU "${FOLDER_VERB}\command" "" '"$INSTDIR\${APP}" --arrange "%1"'
+  WriteRegStr HKCU "${BACKGROUND_VERB}" "" "${VERB_NAME}"
+  WriteRegStr HKCU "${BACKGROUND_VERB}" "Icon" "$INSTDIR\${APP}"
+  WriteRegStr HKCU "${BACKGROUND_VERB}\command" "" '"$INSTDIR\${APP}" --arrange "%V"'
+
+  CreateShortcut "$SMPROGRAMS\Hoylu.lnk" "$INSTDIR\${APP}"
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Hoylu"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\hoylu.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
@@ -70,15 +98,22 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   !insertmacro Regsvr32 '/u "$INSTDIR\${DLL}"'
+  nsExec::Exec '"$INSTDIR\${CLI}" path-remove "$INSTDIR"'
+  Pop $0
 
-  DeleteRegKey HKCU "Software\Classes\Applications\hoylu.exe"
-  DeleteRegKey HKCU "Software\Classes\.stl\OpenWithList\hoylu.exe"
+  DeleteRegKey HKCU "Software\Classes\Applications\${APP}"
+  DeleteRegKey HKCU "Software\Classes\.stl\OpenWithList\${APP}"
+  DeleteRegKey HKCU "${FOLDER_VERB}"
+  DeleteRegKey HKCU "${BACKGROUND_VERB}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   Delete "$SMPROGRAMS\Hoylu.lnk"
+  Delete "$SENDTO\${VERB_NAME}.lnk"
 
-  Delete "$INSTDIR\hoylu.exe"
-  Delete "$INSTDIR\hoylu-cli.exe"
+  Delete "$INSTDIR\${APP}"
+  Delete "$INSTDIR\${CLI}"
   Delete /REBOOTOK "$INSTDIR\${DLL}"
+  Delete /REBOOTOK "$INSTDIR\${APP}.old"
+  Delete /REBOOTOK "$INSTDIR\${CLI}.old"
   Delete /REBOOTOK "$INSTDIR\${DLL}.old"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /REBOOTOK "$INSTDIR"

@@ -18,7 +18,7 @@ docker run --rm \
     "$IMAGE" bash -euc "
         cargo xwin build --release --locked --target $TARGET --workspace
         mkdir -p dist
-        cp /target/$TARGET/release/{hoylu.exe,hoylu-cli.exe,hoylu_thumbnailer.dll} dist/
+        cp /target/$TARGET/release/{hoylu.exe,hoylu-app.exe,hoylu_thumbnailer.dll} dist/
         makensis -V2 -DVERSION=$VERSION installer/hoylu.nsi
         # Fixed name so .../releases/latest/download/hoylu-setup.exe is always the newest installer.
         cp dist/hoylu-setup-$VERSION.exe dist/hoylu-setup.exe

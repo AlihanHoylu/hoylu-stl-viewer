@@ -246,7 +246,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -254,6 +254,7 @@ dependencies = [
  "glam",
  "mesh-core",
  "mesh-repair",
+ "nesting",
  "png",
  "rfd",
  "serde",
@@ -705,12 +706,13 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
  "mesh-core",
  "mesh-repair",
+ "nesting",
  "png",
  "raster",
  "serde_json",
@@ -1982,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
  "rayon",
@@ -1992,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-repair"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mesh-core",
  "rustc-hash 2.1.4",
@@ -2094,6 +2096,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "nesting"
+version = "0.2.0"
+dependencies = [
+ "mesh-core",
+ "rayon",
 ]
 
 [[package]]
@@ -2842,7 +2852,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "raster"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mesh-core",
  "thiserror 2.0.21",
@@ -3424,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "thumbnailer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "raster",
  "windows 0.101.0",
