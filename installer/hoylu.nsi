@@ -48,7 +48,7 @@ Section
 
   !insertmacro Regsvr32 '"$INSTDIR\${DLL}"'
   StrCmp $0 0 +2
-    MessageBox MB_ICONEXCLAMATION "Dosya simgesi eklentisi kaydedilemedi (kod $0)."
+    MessageBox MB_ICONEXCLAMATION "Dosya simgesi eklentisi kaydedilemedi (kod $0)." /SD IDOK
 
   ; "Open with" entry for .stl files.
   WriteRegStr HKCU "Software\Classes\Applications\hoylu.exe" "FriendlyAppName" "Hoylu"

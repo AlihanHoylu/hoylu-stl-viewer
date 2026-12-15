@@ -55,8 +55,6 @@ jobs:
   # Same Docker build developers run on macOS; produces the installer.
   windows-package:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
       - run: scripts/build-win.sh
@@ -64,7 +62,46 @@ jobs:
         with:
           name: windows
           path: dist/
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+
+  # Installs the cross-compiled installer silently, then renders a thumbnail
+  # through the handler it registered.
+  install:
+    needs: windows-package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
         with:
-          files: dist/hoylu-setup-*.exe
+          name: windows
+          path: dist
+      - name: Silent install and render
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\hoylu-setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer failed: $($p.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\Hoylu"
+          Get-ChildItem $dir
+          & "$dir\hoylu-cli.exe" shell-thumb testdata\destekli.stl installed-thumb.png
+          if ($LASTEXITCODE -ne 0) { throw "shell-thumb failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installed-thumbnail
+          path: installed-thumb.png
+
+  # Only tags whose installer passed every check become a release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, thumbnail-handler, licenses, install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/hoylu-setup.exe
+            dist/hoylu-setup-*.exe

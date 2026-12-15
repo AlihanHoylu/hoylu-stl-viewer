@@ -10,6 +10,20 @@ Reçine (MSLA) baskı için açık kaynak STL görüntüleyici ve hazırlık ara
 
 Desteklenmiş (pre-supported) dosyalar için tasarlandı: destekler, taban ve model ayrı kabuklar olarak sayılır ve kabukların birbirine girmesi hata sayılmaz.
 
+## Windows'a kurulum
+
+Komut İstemi'nde (cmd) tek satır; yönetici izni gerekmez, sessiz kurar:
+
+```bat
+curl -L -o %TEMP%\hoylu-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe && %TEMP%\hoylu-setup.exe /S
+```
+
+PowerShell'de `curl` başka bir komutun takma adı olduğu için `curl.exe` yazın:
+
+```powershell
+curl.exe -L -o $env:TEMP\hoylu-setup.exe https://github.com/AlihanHoylu/hoylu-stl-viewer/releases/latest/download/hoylu-setup.exe; & $env:TEMP\hoylu-setup.exe /S
+```
+
 ## Durum
 
 | Faz | İçerik | Durum |
