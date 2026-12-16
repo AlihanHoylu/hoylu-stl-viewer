@@ -3,7 +3,9 @@
 //! Search both plate axes and every lateral phase of a periodic pair of rows.
 //! A shortest-path DP packs the resulting strips into the available height.
 
-use super::{Layout, Mesh, Part, Placement, Plate, Settings};
+use std::sync::OnceLock;
+
+use super::{Layout, Mesh, Placement, Plate, Settings};
 use mesh_core::glam::{Mat4, Vec2};
 use rayon::prelude::*;
 
@@ -155,6 +157,47 @@ fn bands(mesh: &Mesh, angles: &[f32], swap: bool, usable: Vec2, gap: f32, count:
     options
 }
 
+/// Band options of every part along both axes, computed once and reused by
+/// every layout attempt (plate filling tries many copy counts).
+pub(super) struct Strips<'a> {
+    meshes: &'a [&'a Mesh],
+    angles: &'a [f32],
+    settings: &'a Settings,
+    cache: Vec<[OnceLock<Vec<Band>>; 2]>,
+}
+
+impl<'a> Strips<'a> {
+    pub(super) fn new(meshes: &'a [&'a Mesh], angles: &'a [f32], settings: &'a Settings) -> Self {
+        Strips { meshes, angles, settings, cache: meshes.iter().map(|_| Default::default()).collect() }
+    }
+
+    /// Bands for up to `count` copies: rows longer than that are cut short,
+    /// then only the lowest band per capacity is kept.
+    fn bands(&self, part: usize, swap: bool, count: usize) -> Vec<Band> {
+        let s = self.settings;
+        let usable = axes(s.plate - Vec2::splat(2.0 * s.margin), swap);
+        let gap = s.gap.max(0.0) + EPS;
+        let all = self.cache[part][usize::from(swap)]
+            .get_or_init(|| bands(self.meshes[part], self.angles, swap, usable, gap, usize::MAX));
+        let mut options: Vec<Band> = Vec::new();
+        for &band in all {
+            let mut b = band;
+            b.first.count = b.first.count.min(count);
+            if let Some(second) = &mut b.second {
+                second.count = second.count.min(count);
+            }
+            if let Some(old) = options.iter_mut().find(|o| o.count() == b.count()) {
+                if old.height > b.height {
+                    *old = b;
+                }
+            } else {
+                options.push(b);
+            }
+        }
+        options
+    }
+}
+
 // Minimum height to fit n items. The last row can be partially occupied.
 fn select(options: &[Band], count: usize, height: f32, gap: f32) -> Vec<Band> {
     let mut best = vec![(0.0, 0, 0)];
@@ -182,22 +225,21 @@ fn select(options: &[Band], count: usize, height: f32, gap: f32) -> Vec<Band> {
     plan
 }
 
-pub(super) fn arrange(parts: &[Part], s: &Settings, angles: &[f32], order: &[usize], swap: bool) -> Layout {
+pub(super) fn arrange(strips: &Strips, counts: &[usize], order: &[usize], swap: bool) -> Layout {
+    let s = strips.settings;
     let usable = axes(s.plate - Vec2::splat(2.0 * s.margin), swap);
     let gap = s.gap.max(0.0) + EPS;
     let mut layout = Layout::default();
     let mut heights = Vec::new();
     for &part in order {
-        let input = &parts[part];
-        let bounds = input.mesh.bounds();
+        let bounds = strips.meshes[part].bounds();
         let height = bounds.size().z;
-        let options =
-            if height > s.max_height { Vec::new() } else { bands(input.mesh, angles, swap, usable, gap, input.count) };
+        let options = if height > s.max_height { Vec::new() } else { strips.bands(part, swap, counts[part]) };
         if options.is_empty() {
             layout.too_large.push(part);
             continue;
         }
-        let mut left = input.count;
+        let mut left = counts[part];
         let mut index = 0;
         while left > 0 {
             let y = heights.get(index).copied().unwrap_or(0.0);

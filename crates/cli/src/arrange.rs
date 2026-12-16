@@ -12,6 +12,7 @@ use mesh_core::{Mesh, stl};
 #[derive(clap::Args)]
 pub struct Args {
     /// STL dosyaları; adet için sonuna `:adet` ekleyin (ör. parca.stl:3).
+    /// `--fill` ile sondaki sayı alan payıdır (ör. a.stl:50 b.stl:50).
     #[arg(required = true)]
     files: Vec<String>,
     /// Tabla ölçüsü, X×Y mm (ör. 218x123).
@@ -23,9 +24,12 @@ pub struct Args {
     /// Tabla kenarına en az mesafe (mm).
     #[arg(long, default_value_t = 2.0)]
     margin: f32,
-    /// Döndürme adımı: 1 (yok), 4 (90°) veya 8 (45°).
+    /// Döndürme adımı: 1 (yok), 4 (90°), 8 (45°) veya 72 (serbest, 5°).
     #[arg(long, default_value_t = 4)]
     rotations: u32,
+    /// Tek tablayı alabildiği kadar doldur; dosyaların payları alanı böler.
+    #[arg(long)]
+    fill: bool,
     /// Tabla STL'lerinin yazılacağı klasör.
     #[arg(long, short, default_value = ".")]
     out: PathBuf,
@@ -53,9 +57,20 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let start = Instant::now();
-    let layout = nesting::arrange(&parts, &settings);
-    let total: usize = counts.iter().sum();
+    let layout = if args.fill {
+        let refs: Vec<&Mesh> = meshes.iter().collect();
+        let shares: Vec<f32> = counts.iter().map(|&c| c as f32).collect();
+        nesting::fill(&refs, &shares, &settings)
+    } else {
+        nesting::arrange(&parts, &settings)
+    };
+    let total: usize = layout.plates.iter().map(|p| p.placements.len()).sum();
     println!("{total} parça → {} tabla ({} ms)", layout.plates.len(), start.elapsed().as_millis());
+    if args.fill {
+        for (name, n) in names.iter().zip(layout.counts(0, names.len())) {
+            println!("  {name}: {n} adet");
+        }
+    }
     for &part in &layout.too_large {
         println!("  Tablaya sığmıyor: {}", names[part]);
     }

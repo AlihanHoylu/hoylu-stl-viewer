@@ -1,14 +1,23 @@
 //! Automatic plate layout for flat, pre-supported resin parts.
 //!
 //! Parts rotate only around Z. Compare a raster first-fit layout with
-//! interlocking strips along both axes. Include every projected triangle
-//! (including supports) and keep the requested gap in the XY plane.
+//! interlocking strips along both axes, then fill the gaps each leaves with
+//! parts from later plates, in any allowed rotation. Include every projected
+//! triangle (including supports) and keep the requested gap in the XY plane.
+//!
+//! [`fill`] packs one plate as full as it goes, giving each part a share of
+//! the occupied area.
 
 mod rows;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mesh_core::glam::{Mat4, Vec2, Vec3};
 use mesh_core::{Aabb, Mesh, Triangle};
 use rayon::prelude::*;
+
+/// Rotation steps for "any angle": every 5°.
+pub const FREE_ROTATION: u32 = 72;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -20,7 +29,8 @@ pub struct Settings {
     pub gap: f32,
     /// Minimum distance between parts and the plate edge, mm.
     pub margin: f32,
-    /// Rotation steps around Z: 1 = never rotate, 4 = 90°, 8 = 45°.
+    /// Equal rotation steps around Z: 1 = never rotate, 4 = 90°, 8 = 45°,
+    /// [`FREE_ROTATION`] = every 5°.
     pub rotations: u32,
     /// Grid cell size, mm.
     pub cell: f32,
@@ -72,58 +82,159 @@ pub struct Layout {
     pub plates: Vec<Plate>,
     /// Parts that do not fit even on an empty plate.
     pub too_large: Vec<usize>,
+    /// Plate area each part takes, gap included, mm²; zero for parts not laid out.
+    pub areas: Vec<f32>,
 }
 
+impl Layout {
+    /// Copies of each part on `plate`.
+    pub fn counts(&self, plate: usize, parts: usize) -> Vec<usize> {
+        let mut counts = vec![0; parts];
+        for p in self.plates.get(plate).map_or(&[][..], |p| &p.placements) {
+            counts[p.part] += 1;
+        }
+        counts
+    }
+}
+
+/// Lays out `count` copies of every part on as few plates as possible.
 pub fn arrange(parts: &[Part], settings: &Settings) -> Layout {
-    let cell = settings.cell.max(0.05);
-    let pad = settings.gap.max(0.0) * 0.5 + cell;
+    let meshes: Vec<&Mesh> = parts.iter().map(|p| p.mesh).collect();
+    let wanted: Vec<bool> = parts.iter().map(|p| p.count > 0).collect();
+    let counts: Vec<usize> = parts.iter().map(|p| p.count).collect();
+    let angles = rotation_angles(settings);
+    let prepared = Prepared::new(&meshes, &angles, &wanted, settings);
+    let mut layout = prepared.layout(&counts);
+    layout.areas = prepared.areas();
+    layout
+}
+
+/// Fills one plate as far as it goes. Each part gets about `shares[i]` of the
+/// occupied area relative to the others (50 and 50 split it evenly); parts
+/// with a share of zero are left out. Leftover gaps go to whichever part is
+/// furthest below its share and still fits.
+pub fn fill(meshes: &[&Mesh], shares: &[f32], settings: &Settings) -> Layout {
+    let wanted: Vec<bool> = shares.iter().map(|&s| s > 0.0).collect();
+    let angles = rotation_angles(settings);
+    let prepared = Prepared::new(meshes, &angles, &wanted, settings);
+    let mut layout = prepared.fill(shares);
+    layout.areas = prepared.areas();
+    layout
+}
+
+fn rotation_angles(settings: &Settings) -> Vec<f32> {
     let steps = settings.rotations.max(1);
-    let angles: Vec<f32> = (0..steps).map(|i| i as f32 * std::f32::consts::TAU / steps as f32).collect();
+    (0..steps).map(|i| i as f32 * std::f32::consts::TAU / steps as f32).collect()
+}
 
-    let bounds: Vec<Aabb> = parts.iter().map(|p| p.mesh.bounds()).collect();
+/// Rasterised silhouettes and the plate grid, shared by every layout attempt.
+struct Prepared<'a> {
+    meshes: &'a [&'a Mesh],
+    settings: &'a Settings,
+    strips: rows::Strips<'a>,
+    bounds: Vec<Aabb>,
+    /// Per part, one per rotation that fits the plate; empty for parts left out.
+    footprints: Vec<Vec<Footprint>>,
+    cell: f32,
+    grid_origin: Vec2,
+    grid_w: usize,
+    grid_h: usize,
+}
 
-    // The grid covers the usable area plus `pad`, because inflated silhouettes
-    // may reach past the margin by that much.
-    let usable = settings.plate - Vec2::splat(2.0 * settings.margin);
-    let grid_origin = -usable * 0.5 - Vec2::splat(pad);
-    let grid_w = ((usable.x + 2.0 * pad) / cell).floor().max(0.0) as usize;
-    let grid_h = ((usable.y + 2.0 * pad) / cell).floor().max(0.0) as usize;
+impl<'a> Prepared<'a> {
+    fn new(meshes: &'a [&'a Mesh], angles: &'a [f32], wanted: &[bool], settings: &'a Settings) -> Self {
+        let cell = settings.cell.max(0.05);
+        let pad = settings.gap.max(0.0) * 0.5 + cell;
+        let bounds: Vec<Aabb> = meshes.iter().map(|m| m.bounds()).collect();
 
-    // Skip parts outside the build volume before allocating their raster grids.
-    let footprints: Vec<Vec<Footprint>> = parts
-        .par_iter()
-        .zip(&bounds)
-        .map(|(p, b)| {
-            if p.count == 0 || b.size().z > settings.max_height {
-                return Vec::new();
+        // The grid covers the usable area plus `pad`, because inflated silhouettes
+        // may reach past the margin by that much.
+        let usable = settings.plate - Vec2::splat(2.0 * settings.margin);
+        let grid_origin = -usable * 0.5 - Vec2::splat(pad);
+        let grid_w = ((usable.x + 2.0 * pad) / cell).floor().max(0.0) as usize;
+        let grid_h = ((usable.y + 2.0 * pad) / cell).floor().max(0.0) as usize;
+
+        // Skip parts outside the build volume before allocating their raster grids.
+        let footprints = meshes
+            .par_iter()
+            .zip(&bounds)
+            .zip(wanted)
+            .map(|((mesh, b), &wanted)| {
+                if !wanted || b.size().z > settings.max_height {
+                    return Vec::new();
+                }
+                angles.par_iter().filter_map(|&a| Footprint::new(mesh, a, cell, pad, usable)).collect()
+            })
+            .collect();
+        let strips = rows::Strips::new(meshes, angles, settings);
+        Prepared { meshes, settings, strips, bounds, footprints, cell, grid_origin, grid_w, grid_h }
+    }
+
+    /// Smallest silhouette of each part over its rotations, in cells.
+    fn unit(&self, part: usize) -> usize {
+        self.footprints[part].iter().map(|f| f.area).min().unwrap_or(0)
+    }
+
+    fn areas(&self) -> Vec<f32> {
+        (0..self.meshes.len()).map(|i| self.unit(i) as f32 * self.cell * self.cell).collect()
+    }
+
+    fn layout(&self, counts: &[usize]) -> Layout {
+        self.layout_with(counts, true)
+    }
+
+    /// Without `raster`, only the strip layouts are tried when they apply,
+    /// which is much faster with many rotations.
+    fn layout_with(&self, counts: &[usize], raster: bool) -> Layout {
+        let mut order: Vec<_> = (0..counts.len()).filter(|&i| counts[i] > 0).collect();
+        order.sort_by(|&a, &b| {
+            let height = |i: usize| self.bounds[i].size().z;
+            height(b).total_cmp(&height(a)).then_with(|| self.unit(b).cmp(&self.unit(a)))
+        });
+
+        let strips = order.iter().any(|&i| counts[i] > 1 || self.footprints[i].is_empty());
+        let mut candidates = Vec::new();
+        if raster || !strips {
+            candidates.push(self.raster(&order, counts, false));
+            if order.len() > 1 {
+                let mut by_area = order.clone();
+                by_area.sort_by_key(|&i| std::cmp::Reverse(self.unit(i)));
+                candidates.push(self.raster(&by_area, counts, true));
             }
-            angles.par_iter().filter_map(|&a| Footprint::new(p.mesh, a, cell, pad, usable)).collect()
-        })
-        .collect();
+        }
+        if strips || candidates.first().is_some_and(|c| !c.too_large.is_empty()) {
+            let (horizontal, vertical) = rayon::join(
+                || rows::arrange(&self.strips, counts, &order, false),
+                || rows::arrange(&self.strips, counts, &order, true),
+            );
+            candidates.extend([horizontal, vertical]);
+        }
+        let compacted: Vec<Layout> = candidates.into_par_iter().map(|l| self.compact(l)).collect();
+        let mut best = Layout::default();
+        for (i, candidate) in compacted.into_iter().enumerate() {
+            if i == 0 || better(&candidate, &best, &self.bounds, self.settings.gap) {
+                best = candidate;
+            }
+        }
+        best
+    }
 
-    let mut order: Vec<_> = (0..parts.len()).filter(|&i| parts[i].count > 0).collect();
-    let area = |i: usize| footprints[i].first().map_or(0, |f| f.area);
-    order.sort_by(|&a, &b| {
-        let height = |i: usize| bounds[i].size().z;
-        height(b).total_cmp(&height(a)).then_with(|| area(b).cmp(&area(a)))
-    });
-
-    let raster = |sequence: &[usize], prefer_low_top: bool| {
+    /// Places copies one at a time at the lowest free spot over all rotations.
+    fn raster(&self, sequence: &[usize], counts: &[usize], prefer_low_top: bool) -> Layout {
         let mut layout = Layout::default();
         let mut grids: Vec<Grid> = Vec::new();
         for &part in sequence {
             // A full grid can never gain a new spot for the same part.
             let mut start = 0;
-            for _ in 0..parts[part].count {
-                let spot =
-                    grids.iter().enumerate().skip(start).find_map(|(plate, grid)| {
-                        best_spot(grid, &footprints[part], prefer_low_top).map(|s| (plate, s))
-                    });
+            for _ in 0..counts[part] {
+                let spot = grids.iter().enumerate().skip(start).find_map(|(plate, grid)| {
+                    best_spot(grid, &self.footprints[part], prefer_low_top).map(|s| (plate, s))
+                });
                 let (plate, (rotation, gx, gy)) = match spot {
                     Some(found) => found,
                     None => {
-                        let grid = Grid::new(grid_w, grid_h);
-                        let Some(s) = best_spot(&grid, &footprints[part], prefer_low_top) else {
+                        let grid = Grid::new(self.grid_w, self.grid_h);
+                        let Some(s) = best_spot(&grid, &self.footprints[part], prefer_low_top) else {
                             layout.too_large.push(part);
                             break;
                         };
@@ -133,38 +244,152 @@ pub fn arrange(parts: &[Part], settings: &Settings) -> Layout {
                     }
                 };
                 start = plate;
-                let fp = &footprints[part][rotation];
-                grids[plate].occupy(fp, gx, gy);
-                let xy = grid_origin + Vec2::new(gx as f32, gy as f32) * cell - fp.origin;
-                let size = bounds[part].size();
-                let target = &mut layout.plates[plate];
-                target.placements.push(Placement { part, angle: fp.angle, offset: xy.extend(-bounds[part].min.z) });
-                target.height = target.height.max(size.z);
+                self.place(&mut grids[plate], &mut layout.plates[plate], part, rotation, gx, gy);
             }
         }
         layout
-    };
-    let mut layout = raster(&order, false);
-    if order.len() > 1 {
-        let mut by_area = order.clone();
-        by_area.sort_by_key(|&i| std::cmp::Reverse(area(i)));
-        let alternative = raster(&by_area, true);
-        if better(&alternative, &layout, &bounds, settings.gap) {
-            layout = alternative;
-        }
     }
-    if order.iter().any(|&i| parts[i].count > 1 || footprints[i].is_empty() || layout.too_large.contains(&i)) {
-        let (horizontal, vertical) = rayon::join(
-            || rows::arrange(parts, settings, &angles, &order, false),
-            || rows::arrange(parts, settings, &angles, &order, true),
-        );
-        for candidate in [horizontal, vertical] {
-            if better(&candidate, &layout, &bounds, settings.gap) {
-                layout = candidate;
+
+    fn place(&self, grid: &mut Grid, plate: &mut Plate, part: usize, rotation: usize, gx: usize, gy: usize) {
+        let fp = &self.footprints[part][rotation];
+        grid.occupy(fp, gx as isize, gy as isize);
+        let xy = self.grid_origin + Vec2::new(gx as f32, gy as f32) * self.cell - fp.origin;
+        let bounds = self.bounds[part];
+        plate.placements.push(Placement { part, angle: fp.angle, offset: xy.extend(-bounds.min.z) });
+        plate.height = plate.height.max(bounds.size().z);
+    }
+
+    /// Grid of a plate with every placement marked, rounded outwards to whole cells.
+    fn grid_of(&self, plate: &Plate) -> Option<Grid> {
+        let mut grid = Grid::new(self.grid_w, self.grid_h);
+        for p in &plate.placements {
+            let fp = self.footprints[p.part].iter().find(|f| (f.angle - p.angle).abs() < 1e-5)?;
+            let g = (p.offset.truncate() + fp.origin - self.grid_origin) / self.cell;
+            let (x, y) = (g.x.floor() as isize, g.y.floor() as isize);
+            let (dx, dy) = (isize::from(g.x - g.x.floor() > 1e-3), isize::from(g.y - g.y.floor() > 1e-3));
+            for sx in 0..=dx {
+                for sy in 0..=dy {
+                    grid.occupy(fp, x + sx, y + sy);
+                }
             }
         }
+        Some(grid)
     }
-    layout
+
+    /// Moves parts from later plates into gaps on earlier ones, in any allowed
+    /// rotation, and drops plates that end up empty. A part only moves onto a
+    /// plate at least as tall, so no plate takes longer to print.
+    fn compact(&self, mut layout: Layout) -> Layout {
+        if layout.plates.len() < 2 {
+            return layout;
+        }
+        let Some(mut grids) = layout.plates.iter().map(|p| self.grid_of(p)).collect::<Option<Vec<_>>>() else {
+            return layout;
+        };
+        for source in (1..layout.plates.len()).rev() {
+            let moving = std::mem::take(&mut layout.plates[source].placements);
+            let mut kept = Vec::new();
+            for p in moving {
+                let height = self.bounds[p.part].size().z;
+                let target = (0..source).find_map(|t| {
+                    if layout.plates[t].height + 1e-4 < height {
+                        return None;
+                    }
+                    best_spot(&grids[t], &self.footprints[p.part], false).map(|s| (t, s))
+                });
+                match target {
+                    Some((t, (rotation, gx, gy))) => {
+                        self.place(&mut grids[t], &mut layout.plates[t], p.part, rotation, gx, gy)
+                    }
+                    None => kept.push(p),
+                }
+            }
+            let plate = &mut layout.plates[source];
+            plate.height = kept.iter().map(|p| self.bounds[p.part].size().z).fold(0.0, f32::max);
+            plate.placements = kept;
+        }
+        layout.plates.retain(|p| !p.placements.is_empty());
+        layout
+    }
+
+    fn fill(&self, shares: &[f32]) -> Layout {
+        let n = self.meshes.len();
+        let parts: Vec<usize> = (0..n).filter(|&i| shares[i] > 0.0 && !self.footprints[i].is_empty()).collect();
+        let too_large: Vec<usize> = (0..n).filter(|&i| shares[i] > 0.0 && self.footprints[i].is_empty()).collect();
+        let total: f32 = parts.iter().map(|&i| shares[i]).sum();
+        let counts_for = |area: f64| -> Vec<usize> {
+            let mut counts = vec![0; n];
+            for &i in &parts {
+                counts[i] = (area * f64::from(shares[i] / total) / self.unit(i) as f64).floor() as usize;
+            }
+            counts
+        };
+        // The largest total area, split by the shares, that still fits on one plate.
+        let mut best = Layout::default();
+        let mut best_counts = vec![0; n];
+        let (mut lo, mut hi) = (0.0, (self.grid_w * self.grid_h) as f64);
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            let counts = counts_for(mid);
+            if counts == best_counts {
+                lo = mid;
+                continue;
+            }
+            let fits = |layout: &Layout| {
+                let placed: usize = layout.plates.iter().map(|p| p.placements.len()).sum();
+                layout.plates.len() <= 1 && placed == counts.iter().sum::<usize>()
+            };
+            let layout = self.layout_with(&counts, false);
+            if fits(&layout) {
+                (lo, best, best_counts) = (mid, layout, counts);
+            } else {
+                hi = mid;
+            }
+        }
+        // The full search may still do better for the counts found.
+        if best_counts.iter().any(|&c| c > 0) {
+            let full = self.layout(&best_counts);
+            if full.plates.len() <= 1 && better(&full, &best, &self.bounds, self.settings.gap) {
+                best = full;
+            }
+        }
+        self.top_up(&mut best, &parts, shares);
+        best.too_large = too_large;
+        best
+    }
+
+    /// Adds copies to the single plate until nothing fits, always trying the
+    /// part furthest below its share first.
+    fn top_up(&self, layout: &mut Layout, parts: &[usize], shares: &[f32]) {
+        if parts.is_empty() {
+            return;
+        }
+        if layout.plates.is_empty() {
+            layout.plates.push(Plate::default());
+        }
+        let Some(mut grid) = self.grid_of(&layout.plates[0]) else { return };
+        let mut taken = vec![0.0f64; self.meshes.len()];
+        for p in &layout.plates[0].placements {
+            taken[p.part] += self.unit(p.part) as f64;
+        }
+        let mut open = parts.to_vec();
+        while !open.is_empty() {
+            let deficit = |i: usize| taken[i] / f64::from(shares[i]);
+            let (k, &part) = open.iter().enumerate().min_by(|a, b| deficit(*a.1).total_cmp(&deficit(*b.1))).unwrap();
+            match best_spot(&grid, &self.footprints[part], false) {
+                Some((rotation, gx, gy)) => {
+                    self.place(&mut grid, &mut layout.plates[0], part, rotation, gx, gy);
+                    taken[part] += self.unit(part) as f64;
+                }
+                None => {
+                    open.remove(k);
+                }
+            }
+        }
+        if layout.plates[0].placements.is_empty() {
+            layout.plates.clear();
+        }
+    }
 }
 
 // Never trade a missing part for a smaller layout. For equal plate counts,
@@ -212,12 +437,22 @@ pub fn plate_triangles(meshes: &[&Mesh], plate: &Plate) -> impl ExactSizeIterato
 }
 
 /// Lowest (then leftmost) free spot over all rotations: (rotation, x, y).
+/// With `prefer_low_top`, the spot whose top edge is lowest wins instead.
 fn best_spot(grid: &Grid, footprints: &[Footprint], prefer_low_top: bool) -> Option<(usize, usize, usize)> {
+    // Once one rotation fits at some height, the others need not search higher.
+    let bound = AtomicUsize::new(usize::MAX);
+    let key = |r: usize, y: usize| if prefer_low_top { y + footprints[r].height } else { y };
     footprints
         .par_iter()
         .enumerate()
-        .filter_map(|(r, fp)| grid.find(fp).map(|(x, y)| (r, x, y)))
-        .min_by_key(|&(r, x, y)| (if prefer_low_top { y + footprints[r].height } else { y }, x, r))
+        .filter_map(|(r, fp)| {
+            let limit = bound.load(Ordering::Relaxed);
+            let lift = if prefer_low_top { fp.height } else { 0 };
+            let (x, y) = grid.find(fp, limit.checked_sub(lift)?)?;
+            bound.fetch_min(key(r, y), Ordering::Relaxed);
+            Some((r, x, y))
+        })
+        .min_by_key(|&(r, x, y)| (key(r, y), x, r))
 }
 
 /// A rotated, inflated silhouette as filled runs per row.
@@ -376,12 +611,12 @@ impl Grid {
         None
     }
 
-    /// Bottom-left first spot where the footprint fits.
-    fn find(&self, fp: &Footprint) -> Option<(usize, usize)> {
+    /// Bottom-left first spot where the footprint fits, no higher than `max_y`.
+    fn find(&self, fp: &Footprint, max_y: usize) -> Option<(usize, usize)> {
         if fp.width == 0 || fp.width > self.width || fp.height > self.height {
             return None;
         }
-        for gy in 0..=self.height - fp.height {
+        for gy in 0..=(self.height - fp.height).min(max_y) {
             let mut gx = 0;
             'scan: while gx + fp.width <= self.width {
                 for (dy, runs) in fp.rows.iter().enumerate() {
@@ -399,11 +634,17 @@ impl Grid {
         None
     }
 
-    fn occupy(&mut self, fp: &Footprint, gx: usize, gy: usize) {
+    /// Marks the footprint's cells at (gx, gy); cells off the grid are skipped.
+    fn occupy(&mut self, fp: &Footprint, gx: isize, gy: isize) {
         for (dy, runs) in fp.rows.iter().enumerate() {
-            let base = (gy + dy) * self.words;
+            let y = gy + dy as isize;
+            if y < 0 || y >= self.height as isize {
+                continue;
+            }
+            let base = y as usize * self.words;
             for &(a, b) in runs {
-                let (a, b) = (gx + a, gx + b);
+                let a = (gx + a as isize).clamp(0, self.width as isize) as usize;
+                let b = (gx + b as isize).clamp(0, self.width as isize) as usize;
                 let mut x = a;
                 while x < b {
                     let w = x / 64;
@@ -582,12 +823,98 @@ mod tests {
     }
 
     #[test]
+    fn later_plates_fill_gaps_on_earlier_ones() {
+        // One 30 mm block leaves an L-shaped gap that holds every small cube,
+        // which a second plate holds here only to start with.
+        let block = cuboid(Vec3::ZERO, Vec3::new(30.0, 30.0, 10.0));
+        let small = cuboid(Vec3::ZERO, Vec3::splat(8.0));
+        let s = settings(50.0);
+        let meshes = [&block, &small];
+        let angles = rotation_angles(&s);
+        let prepared = Prepared::new(&meshes, &angles, &[true, true], &s);
+        let at = |part: usize, x: f32, y: f32| {
+            let b = meshes[part].bounds();
+            Placement { part, angle: 0.0, offset: Vec3::new(x - b.min.x, y - b.min.y, -b.min.z) }
+        };
+        let first = Plate { placements: vec![at(0, -25.0, -25.0)], height: 10.0 };
+        let second = Plate { placements: (0..5).map(|i| at(1, -25.0 + 10.0 * i as f32, -25.0)).collect(), height: 8.0 };
+        let layout = prepared.compact(Layout { plates: vec![first, second], ..Default::default() });
+        assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.plates[0].placements.len(), 6);
+        assert_valid(&meshes, &layout, &s);
+    }
+
+    #[test]
+    fn parts_never_move_onto_a_lower_plate() {
+        let low = cuboid(Vec3::ZERO, Vec3::new(30.0, 30.0, 5.0));
+        let tall = cuboid(Vec3::ZERO, Vec3::splat(8.0));
+        let s = settings(50.0);
+        let meshes = [&low, &tall];
+        let angles = rotation_angles(&s);
+        let prepared = Prepared::new(&meshes, &angles, &[true, true], &s);
+        let b = tall.bounds();
+        let first = Plate {
+            placements: vec![Placement { part: 0, angle: 0.0, offset: Vec3::new(-25.0, -25.0, 0.0) }],
+            height: 5.0,
+        };
+        let second = Plate {
+            placements: vec![Placement { part: 1, angle: 0.0, offset: Vec3::new(-b.min.x, -b.min.y, -b.min.z) }],
+            height: 8.0,
+        };
+        let layout = prepared.compact(Layout { plates: vec![first, second], ..Default::default() });
+        assert_eq!(layout.plates.len(), 2);
+    }
+
+    #[test]
+    fn fill_splits_the_plate_by_share() {
+        let big = cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 5.0));
+        let small = cuboid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0));
+        let s = Settings { gap: 1.0, ..settings(60.0) };
+        let layout = fill(&[&big, &small], &[50.0, 50.0], &s);
+        assert_eq!(layout.plates.len(), 1);
+        let counts = layout.counts(0, 2);
+        assert!(counts[0] > 0 && counts[1] > 0, "{counts:?}");
+        let area = |i: usize| counts[i] as f32 * layout.areas[i];
+        let share = area(0) / (area(0) + area(1));
+        assert!((0.35..=0.65).contains(&share), "{share} {counts:?}");
+        // Nothing more fits: a full plate leaves no room for one more small cube.
+        let more = arrange(&[Part { mesh: &big, count: counts[0] }, Part { mesh: &small, count: counts[1] + 1 }], &s);
+        assert!(more.plates.len() > 1, "{counts:?}");
+        assert_valid(&[&big, &small], &layout, &s);
+    }
+
+    #[test]
+    fn fill_with_one_part_fills_the_plate() {
+        let cube = cuboid(Vec3::ZERO, Vec3::splat(10.0));
+        let s = settings(50.0);
+        let layout = fill(&[&cube], &[100.0], &s);
+        assert_eq!(layout.counts(0, 1), vec![16]);
+        assert_valid(&[&cube], &layout, &s);
+        assert!(fill(&[&cube], &[0.0], &s).plates.is_empty());
+    }
+
+    #[test]
+    fn free_rotation_fits_a_bar_across_the_diagonal() {
+        let bar = cuboid(Vec3::ZERO, Vec3::new(60.0, 4.0, 2.0));
+        let s = settings(50.0);
+        assert_eq!(arrange(&[Part { mesh: &bar, count: 1 }], &s).too_large, vec![0]);
+        let free = Settings { rotations: FREE_ROTATION, ..s };
+        let layout = arrange(&[Part { mesh: &bar, count: 1 }], &free);
+        assert!(layout.too_large.is_empty());
+        let angle = layout.plates[0].placements[0].angle.to_degrees();
+        assert!((angle % 90.0 - 45.0).abs() < 15.0, "{angle}");
+        assert_valid(&[&bar], &layout, &free);
+    }
+
+    #[test]
     fn grid_bit_helpers() {
         assert_eq!(ones(0, 64), u64::MAX);
         assert_eq!(ones(3, 5), 0b11000);
         let mut g = Grid::new(130, 1);
         let fp = Footprint { angle: 0.0, origin: Vec2::ZERO, width: 1, height: 1, rows: vec![vec![(0, 1)]], area: 1 };
         g.occupy(&fp, 70, 0);
+        g.occupy(&fp, -5, 0);
+        g.occupy(&fp, 200, 0);
         assert_eq!(g.last_occupied(0, 0, 130), Some(70));
         assert_eq!(g.last_occupied(0, 0, 70), None);
         assert_eq!(g.last_occupied(0, 71, 130), None);

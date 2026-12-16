@@ -2,11 +2,11 @@
 
 Reçine (MSLA) baskı için açık kaynak STL görüntüleyici ve hazırlık aracı. Windows için geliştiriliyor; geliştirme macOS'ta yapılıyor.
 
-- STL görüntüleme (binary ve ASCII, milyonlarca üçgen)
+- STL görüntüleme (binary ve ASCII, milyonlarca üçgen); 3B, üst, ön, sağ, sol, arka ve alt görünümler, perspektif/ortografik
 - Açık yüzey (delik), manifold olmayan kenar, ters yüz, ters kabuk tespiti
-- Onarım: çatlak dikme, yön düzeltme, delik kapatma, ters kabuk düzeltme
+- Onarım: çatlak dikme, yön düzeltme, delik kapatma (8 şeklinde sınırlar dahil), ters kabuk düzeltme
 - Windows Gezgini'nde `.stl` dosya simgelerinde önizleme (GPU'suz, ~270 KB'lık eklenti)
-- Tabla dizimi: parçaları adetleriyle, birbirine değmeden tablalara dizer; her tabla ayrı STL
+- Tabla dizimi: parçaları adetleriyle ya da tabladaki alan paylarıyla (ör. %50 / %50), birbirine değmeden dizer; 90°, 45° veya serbest açı; her tabla ayrı STL
 - `hoylu update` ile tek komutla güncelleme
 
 Desteklenmiş (pre-supported) dosyalar için tasarlandı: destekler, taban ve model ayrı kabuklar olarak sayılır ve kabukların birbirine girmesi hata sayılmaz.
@@ -33,19 +33,47 @@ curl.exe -fsSL --retry 3 -o $setup https://github.com/AlihanHoylu/hoylu-stl-view
 if ($LASTEXITCODE -eq 0) { Start-Process -FilePath $setup -ArgumentList '/S' -Wait }
 ```
 
+## Kullanım
+
+Hoylu'nun iki ayrı çalışma ekranı vardır:
+
+- **Görüntüle ve onar**: tek bir modeli inceler, hataları gösterir, onarır ve kaydeder. Başka bir dosya açtığınızda açık modelin yerini alır.
+- **Tabla dizimi**: birden fazla parçayı tablalara dizer ve her tablayı STL olarak kaydeder.
+
+Uygulamayı tek başına açtığınızda (`hoylu` ya da `hoylu-app.exe`) ana menü gelir. Buradan iki ekrandan birini ya da **Son açılanlar** listesindeki bir dosyayı seçebilirsiniz. Menüye tek dosya sürüklerseniz Görüntüle ve onar, birden fazla dosya sürüklerseniz Tabla dizimi açılır. Bir STL dosyasını Gezgin'de **Birlikte aç → Hoylu** ile (Hoylu varsayılan uygulamaysa çift tıklayarak) ya da `hoylu model.stl` komutuyla açtığınızda doğrudan **Görüntüle ve onar** ekranı gelir. Gezgin'deki **Hoylu ile tablaya diz** komutu ise **Tabla dizimi** ekranını açar. Görüntüle ve onar ekranındaki **Tablaya gönder** düğmesi, modeli o anki hâliyle (onarıldıysa onarılmış hâliyle) tabla dizimine ekler. Her ekranın sol üstündeki **Ana menü** düğmesi menüye döner. Açık modeller ekranlar arasında geçerken kapanmaz.
+
+3B görünümün üstündeki düğmeler kamerayı hazır açılara çevirir. Sol alttaki eksen göstergesinde bir eksene tıklamak da o yönden bakmayı sağlar.
+
+| Tuş | İşlev |
+|---|---|
+| 1–7 | 3B, Üst, Ön, Sağ, Sol, Arka, Alt görünüm |
+| F veya çift tık | Tümünü görünüme sığdır |
+| P | Perspektif / ortografik geçişi (ortografik görünümde uzaktaki parçalar küçülmez) |
+| Ctrl+O | Dosya aç / parça ekle |
+| Sol tık sürükle | Döndür |
+| Sağ veya orta tık sürükle | Kaydır |
+| Tekerlek | Yakınlaştır |
+
 ## Model kontrolü ve onarım
 
 Üçgen ve kabuk sayıları modelin yapısını gösterir. Açık kenar sayısı sıfır olsa bile aynı kenarı üç veya daha fazla yüz paylaşabilir. **Onar** işleminden sonra Hoylu modeli yeniden analiz eder ve çözülemeyen sorunları gösterir.
+
+Onarım önce birbirine 0,01 mm'den yakın açık kenar köşelerini birleştirir (çatlak dikme), sonra delikleri kapatır. Delik sınırı aynı köşeden iki kez geçiyorsa (8 şekli) iki ayrı halkaya bölünüp ayrı ayrı doldurulur. Doldurma, modelde zaten var olan bir kenarı ya da üçgeni yeniden kullanmaz; böylece kapanan delik yerine yeni bir "üç yüzün paylaştığı kenar" hatası oluşmaz. Köşe birleştirme bir dikişi düğümleyip sonucu kötüleştirirse Hoylu, Magics'teki delik doldurma gibi, delikleri birleştirme yapmadan olduğu gibi kapatan sonucu seçer.
 
 Varsayılan onarım, 0,1 mm ve altındaki kısa kenarlarda dört yüzün dengeli biçimde buluştuğu temasları ayırmayı dener. Çok ince yüzleri de yeniden üçgenler. Bu işlem, tabla koordinatlarına taşınan üçgenlerin STL'ye yazılırken sıfır alana düşmesini azaltır. Komut satırında `--tolerance 0` bu yerel düzeltmeleri ve çatlak dikmeyi kapatır. Onarılan dosyayı kaydettikten sonra dilimleyicide katmanları ve destekleri kontrol edin.
 
 ## Tabla dizimi
 
-Uygulamada üstteki **Tabla dizimi** sekmesinde her model için adet, tabla ölçüsü (X × Y × Z), parçalar arası boşluk ve kenar payı ayarlanır. **Diz** parçaları birbirine değmeden yerleştirir; sığmayanlar için yeni tablalar açılır ve yan yana çizilir. Yüksek parçalar aynı tablada toplanır, çünkü reçine baskıda süreyi tabladaki en yüksek parça belirler. **Tablaları STL olarak kaydet…** her tablayı ayrı bir dosyaya (`tabla-1.stl`, `tabla-2.stl` …) yazar.
+**Tabla dizimi** ekranının üstünde iki yöntem vardır:
 
-Bir modelden birden fazla kopya istiyorsanız modeli bir kez açıp **Adet** değerini artırın. Saplı parçalar için **90° adımlarla** veya **45° adımlarla** seçeneği karşılıklı sıralara izin verir. Hoylu, destekler dahil tüm üçgenlerin üstten izdüşümünü kullanır. Parçalar arasındaki boşluk yatay düzlemde ölçülür.
+- **Adet ile**: her parçadan istediğiniz adedi yerleştirir. **Diz** parçaları birbirine değmeden yerleştirir; sığmayanlar için yeni tablalar açılır ve yan yana çizilir. Yüksek parçalar aynı tablada toplanır, çünkü reçine baskıda süreyi tabladaki en yüksek parça belirler. **Tablaları STL olarak kaydet…** her tablayı ayrı bir dosyaya (`tabla-1.stl`, `tabla-2.stl` …) yazar.
+- **Tablayı doldur**: tek tablayı alabildiği kadar doldurur. Her parçaya, tablada kaplayacağı alanın yüzdesini (**Pay**) verirsiniz: %50 ve %50 tablayı iki parça arasında eşit böler. Paylar toplamı 100 olmak zorunda değildir; aralarındaki oran kullanılır. Hoylu önce bu orana uyan en büyük adetleri bulur, sonra kalan boşlukları payının en gerisinde kalan ve oraya sığan parçayla doldurur. Sonuç kartı her parçanın adedini ve gerçekte kapladığı alan payını gösterir.
 
-Algoritma, tablanın iki yönünde tek ve çift sıraları dener. Çift sıralarda bir tekrar aralığı boyunca 512 farklı kaydırmayı tarar. Dinamik programlama, hesaplanan sıra seçenekleri arasından belirli bir adedi en az yükseklikte yerleştiren kombinasyonu bulur. Bu sonuç, serbest yerleşim denemeleriyle karşılaştırılır. Öncelik tüm parçaları yerleştirmek, ardından tabla sayısını ve toplam baskı yüksekliğini azaltmaktır. Arama, olası tüm açılar ve konumlar için mutlak optimumu garanti etmez.
+Tabla ölçüsü (X × Y × Z), parçalar arası boşluk, kenar payı ve döndürme iki yöntemde de ortaktır. **Döndürme** seçenekleri: yok, 90° adımlarla, 45° adımlarla ve **Serbest**. Serbest seçeneğinde Hoylu her parçayı 5°'lik adımlarla deneyip en uygun açıyı kendisi seçer; dizim daha uzun sürer (birkaç saniye).
+
+Bir modelden birden fazla kopya istiyorsanız modeli bir kez ekleyip **Adet** değerini − / + düğmeleriyle artırın. Saplı parçalar için **90° adımlarla** veya **45° adımlarla** seçeneği karşılıklı sıralara izin verir. Hoylu, destekler dahil tüm üçgenlerin üstten izdüşümünü kullanır. Parçalar arasındaki boşluk yatay düzlemde ölçülür.
+
+Algoritma, tablanın iki yönünde tek ve çift sıraları dener. Çift sıralarda bir tekrar aralığı boyunca 512 farklı kaydırmayı tarar. Dinamik programlama, hesaplanan sıra seçenekleri arasından belirli bir adedi en az yükseklikte yerleştiren kombinasyonu bulur. Bu sonuç, serbest yerleşim denemeleriyle karşılaştırılır. Her sonuçta, sonraki tablalara kalan parçalar önceki tablaların boşluklarına (sıra sonları, üst şerit, parça araları) izin verilen her açıyla yerleştirilmeye çalışılır. Böylece aynı tabla bölgesinde yatay ve dikey parçalar bir arada bulunabilir; boşalan tablalar kaldırılır. Bir parça yalnızca kendisinden alçak olmayan bir tablaya taşınır, böylece hiçbir tablanın baskı süresi uzamaz. Öncelik tüm parçaları yerleştirmek, ardından tabla sayısını ve toplam baskı yüksekliğini azaltmaktır. Arama, olası tüm açılar ve konumlar için mutlak optimumu garanti etmez.
 
 Gezgin'den:
 - STL dosyalarını seçip sağ tık → **Gönder → Hoylu ile tablaya diz**
@@ -74,6 +102,7 @@ cargo run -p app --release -- model.stl      # uygulamayı Mac'te çalıştır
 cargo run -p cli --release -- analyze model.stl
 cargo run -p cli --release -- repair model.stl onarilmis.stl
 cargo run -p cli --release -- arrange parca.stl:6 diger.stl:3 --plate 218x123 --gap 2 --out tablalar
+cargo run -p cli --release -- arrange a.stl:50 b.stl:50 --fill --rotations 72 --out tablalar   # tek tablayı %50/%50 doldur, serbest açı
 cargo run -p cli --release -- thumb model.stl simge.png   # Gezgin simgesiyle aynı çizim
 ```
 

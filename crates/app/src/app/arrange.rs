@@ -1,21 +1,26 @@
-//! "Tabla dizimi" mode: copies per model, layout settings, the resulting
-//! plates side by side in the view, and one STL per plate.
+//! "Tabla dizimi": copies per part (or each part's share of one full plate),
+//! layout settings, the resulting plates side by side in the view, and one STL
+//! per plate.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect};
+use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, Pos2, Rect, RichText};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use mesh_core::{Aabb, Mesh, stl};
 
-use super::{HoyluApp, Message, file_name};
+use super::viewport::{self, Empty, Scene};
+use super::{HoyluApp, Message, Model, Screen, Workspace, file_name, side_panel, status_bar, top_bar};
 use crate::scene::{Draw, DrawKind, ModelId};
+use crate::theme::{self, Button, Icon};
 
 /// Space between plates drawn side by side, mm.
 const PLATE_SPACING: f32 = 30.0;
 
 #[derive(Default)]
 pub struct State {
+    /// Parts to lay out; separate from the models on the viewing screen.
+    pub ws: Workspace,
     pub result: Option<Arranged>,
     pub running: bool,
     /// Lay out as soon as the files given on the command line are loaded.
@@ -28,24 +33,42 @@ pub struct Arranged {
     layout: nesting::Layout,
     /// Model of each part index in `layout`.
     parts: Vec<ModelId>,
-    key: Key,
+    key: LayoutKey,
 }
 
 /// Everything a layout depends on; a different key means the layout is stale.
 #[derive(Clone, PartialEq)]
-struct Key {
-    models: Vec<(ModelId, usize, u32)>,
+struct LayoutKey {
+    fill: bool,
+    /// Model, copies or share (as bits), and mesh generation.
+    models: Vec<(ModelId, u32, u32)>,
     plate: [f32; 3],
     gap: f32,
     margin: f32,
     rotations: u32,
 }
 
+enum Action {
+    Remove(ModelId),
+    Add,
+    Arrange,
+    Save,
+}
+
 impl HoyluApp {
-    fn arrange_key(&self) -> Key {
+    fn arrange_key(&self) -> LayoutKey {
         let s = &self.settings;
-        Key {
-            models: self.models.iter().filter(|m| m.count > 0).map(|m| (m.id, m.count, m.generation)).collect(),
+        let amount = |m: &Model| if s.fill_plate { m.share.to_bits() } else { m.count as u32 };
+        LayoutKey {
+            fill: s.fill_plate,
+            models: self
+                .arrange
+                .ws
+                .models
+                .iter()
+                .filter(|m| wanted(m, s.fill_plate))
+                .map(|m| (m.id, amount(m), m.generation))
+                .collect(),
             plate: s.plate_mm,
             gap: s.gap_mm,
             margin: s.margin_mm,
@@ -59,8 +82,15 @@ impl HoyluApp {
 
     pub(super) fn start_arrange(&mut self, ctx: &egui::Context) {
         let key = self.arrange_key();
-        let parts: Vec<(ModelId, Arc<Mesh>, usize)> =
-            self.models.iter().filter(|m| m.count > 0).map(|m| (m.id, Arc::clone(&m.mesh), m.count)).collect();
+        let fill = self.settings.fill_plate;
+        let parts: Vec<(ModelId, Arc<Mesh>, usize, f32)> = self
+            .arrange
+            .ws
+            .models
+            .iter()
+            .filter(|m| wanted(m, fill))
+            .map(|m| (m.id, Arc::clone(&m.mesh), m.count, m.share))
+            .collect();
         if parts.is_empty() {
             return;
         }
@@ -77,9 +107,15 @@ impl HoyluApp {
         self.arrange.saved.clear();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let inputs: Vec<nesting::Part> =
-                parts.iter().map(|(_, m, c)| nesting::Part { mesh: m, count: *c }).collect();
-            let layout = nesting::arrange(&inputs, &settings);
+            let layout = if fill {
+                let meshes: Vec<&Mesh> = parts.iter().map(|p| p.1.as_ref()).collect();
+                let shares: Vec<f32> = parts.iter().map(|p| p.3).collect();
+                nesting::fill(&meshes, &shares, &settings)
+            } else {
+                let inputs: Vec<nesting::Part> =
+                    parts.iter().map(|(_, m, c, _)| nesting::Part { mesh: m, count: *c }).collect();
+                nesting::arrange(&inputs, &settings)
+            };
             let parts = parts.iter().map(|p| p.0).collect();
             let _ = tx.send(Message::Arranged(Arranged { layout, parts, key }));
             ctx.request_repaint();
@@ -94,15 +130,22 @@ impl HoyluApp {
         Vec3::new(index as f32 * (self.settings.plate_mm[0] + PLATE_SPACING), 0.0, 0.0)
     }
 
-    pub(super) fn arranged_bounds(&self) -> Aabb {
-        if self.mode != super::Mode::Arrange {
-            return Aabb::EMPTY;
-        }
+    /// All plates with their build volumes.
+    fn arranged_bounds(&self) -> Aabb {
         let plate = self.plate_bounds();
         Aabb { min: plate.min, max: plate.max + self.plate_offset(self.plate_count() - 1) }
     }
 
-    pub(super) fn arranged_draws(&self) -> Vec<Draw> {
+    /// All plates, only as high as the tallest part, so views frame the parts.
+    pub(super) fn arranged_fit(&self) -> Aabb {
+        let mut bounds = self.arranged_bounds();
+        let tallest =
+            self.arrange.result.as_ref().map_or(0.0, |r| r.layout.plates.iter().map(|p| p.height).fold(0.0, f32::max));
+        bounds.max.z = tallest.max(1.0);
+        bounds
+    }
+
+    fn arranged_draws(&self) -> Vec<Draw> {
         let mut draws: Vec<Draw> = (0..self.plate_count())
             .map(|k| Draw {
                 kind: DrawKind::Plate,
@@ -114,7 +157,9 @@ impl HoyluApp {
         for (k, plate) in result.layout.plates.iter().enumerate() {
             let shift = Mat4::from_translation(self.plate_offset(k));
             for p in &plate.placements {
-                let Some(model) = self.models.iter().find(|m| m.id == result.parts[p.part]) else { continue };
+                let Some(model) = self.arrange.ws.models.iter().find(|m| m.id == result.parts[p.part]) else {
+                    continue;
+                };
                 draws.push(Draw {
                     kind: DrawKind::Mesh(model.id),
                     transform: shift * p.transform(),
@@ -126,7 +171,7 @@ impl HoyluApp {
     }
 
     /// Place each label below the projected base, even after orbiting the camera.
-    pub(super) fn plate_labels(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4, color: Color32) {
+    fn plate_labels(&self, painter: &egui::Painter, rect: Rect, view_proj: Mat4) {
         let [x, y, _] = self.settings.plate_mm;
         'plates: for k in 0..self.plate_count() {
             let mut base = Rect::NOTHING;
@@ -140,139 +185,320 @@ impl HoyluApp {
                     base.extend_with(to_screen(rect, clip / clip.w));
                 }
             }
-            let pos = base.center_bottom() + egui::vec2(0.0, 6.0);
-            painter.text(pos, Align2::CENTER_TOP, format!("Tabla {}", k + 1), FontId::proportional(15.0), color);
+            let pos = base.center_bottom() + egui::vec2(0.0, 8.0);
+            painter.text(pos, Align2::CENTER_TOP, format!("Tabla {}", k + 1), theme::bold(15.0), theme::TEXT_DIM);
         }
     }
 
-    pub(super) fn arrange_panel(&mut self, ui: &mut egui::Ui) {
-        let mut start = false;
-        let mut save = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Tabla dizimi");
-            if self.models.is_empty() && self.loading.is_empty() {
-                ui.weak("“STL Aç” ile ya da dosyaları sürükleyip bırakarak model ekleyin.");
+    pub(super) fn arrange_screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut actions = Vec::new();
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            actions.push(Action::Add);
+        }
+        let mut clear = false;
+        let has_models = !self.arrange.ws.models.is_empty();
+        let home = top_bar(ui, "arrange-top", "Tabla dizimi", |ui| {
+            if ui.add(Button::new("Parça ekle").icon(Icon::Plus)).on_hover_text("STL dosyası ekle (Ctrl+O)").clicked()
+            {
+                actions.push(Action::Add);
             }
-            for path in &self.loading {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clear = has_models && ui.add(Button::danger("Tümünü kaldır").icon(Icon::Trash)).clicked();
+            });
+        });
+        let copies: usize = self.arrange.ws.models.iter().map(|m| m.count).sum();
+        let kinds = self.arrange.ws.models.len();
+        let status = if self.settings.fill_plate {
+            format!("{kinds} çeşit · tabla doldurma")
+        } else {
+            format!("{kinds} çeşit · {copies} parça")
+        };
+        status_bar(ui, "arrange-status", &status);
+        side_panel(ui, "arrange-panel", |ui| self.arrange_panel(ui, &mut actions));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let scene =
+                Scene { draws: self.arranged_draws(), bounds: self.arranged_bounds(), fit: self.arranged_fit() };
+            let empty = self.arrange.ws.is_empty().then_some(Empty {
+                title: "Dizilecek parçaları buraya sürükleyin",
+                hint: "Adetleri ve tabla ölçüsünü soldaki panelden ayarlayın",
+                button: "Parça ekle",
+            });
+            let shown = viewport::show(ui, "arrange-view", &mut self.arrange.ws.camera, scene, empty);
+            if shown.open {
+                actions.push(Action::Add);
+            }
+            if !self.arrange.ws.is_empty() {
+                self.plate_labels(&ui.painter_at(shown.rect), shown.rect, shown.view_proj);
+            }
+        });
+
+        for action in actions {
+            match action {
+                Action::Remove(id) => self.remove(Screen::Arrange, id),
+                Action::Add => self.pick_files(Screen::Arrange, &ctx),
+                Action::Arrange => self.start_arrange(&ctx),
+                Action::Save => self.save_plates(),
+            }
+        }
+        if clear {
+            self.remove_all(Screen::Arrange);
+            self.arrange.result = None;
+        }
+        if home {
+            self.screen = Screen::Home;
+        }
+    }
+
+    fn arrange_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        self.errors_ui(ui);
+        theme::section(ui, "Yöntem");
+        theme::card().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = (ui.available_width() - 4.0) / 2.0;
+                let fill = &mut self.settings.fill_plate;
+                let hint = "Her parçadan istediğiniz adedi yerleştirir; sığmayanlar için yeni tabla açar.";
+                if ui.add(Button::ghost("Adet ile").width(w).selected(!*fill)).on_hover_text(hint).clicked() {
+                    *fill = false;
+                }
+                let hint = "Tek tablayı alabildiği kadar doldurur. Her parçanın tablada kaplayacağı alan payını \
+                            yüzde olarak verirsiniz, ör. %50 ve %50.";
+                if ui.add(Button::ghost("Tablayı doldur").width(w).selected(*fill)).on_hover_text(hint).clicked() {
+                    *fill = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        theme::section(ui, "Parçalar");
+        let fill = self.settings.fill_plate;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.arrange.ws.is_empty() {
+                ui.label(RichText::new("Henüz parça yok.").color(theme::TEXT_DIM));
+            }
+            for path in &self.arrange.ws.loading {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui.add(egui::Spinner::new().size(18.0).color(theme::ACCENT));
                     ui.label(file_name(path));
                 });
             }
-            if !self.models.is_empty() {
-                egui::Grid::new("copies").num_columns(3).striped(true).show(ui, |ui| {
-                    ui.strong("Model");
-                    ui.strong("Adet");
-                    ui.strong("Yükseklik");
-                    ui.end_row();
-                    for m in &mut self.models {
-                        ui.label(&m.name);
-                        ui.add(egui::DragValue::new(&mut m.count).range(0..=999));
-                        ui.label(format!("{:.1} mm", m.report.bounds.size().z));
-                        ui.end_row();
-                    }
-                });
-            }
-
-            ui.separator();
-            ui.heading("Ayarlar");
-            let s = &mut self.settings;
-            egui::Grid::new("arrange-settings").num_columns(2).show(ui, |ui| {
-                ui.label("Tabla X × Y × Z (mm)");
+            let count = self.arrange.ws.models.len();
+            for (i, m) in self.arrange.ws.models.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    for value in &mut s.plate_mm {
-                        ui.add(egui::DragValue::new(value).range(10.0..=1000.0).speed(0.5).max_decimals(2));
-                    }
+                    let (color, hint) = if m.report.is_print_ready() {
+                        (theme::SUCCESS, "Baskıya hazır")
+                    } else {
+                        (
+                            theme::WARNING,
+                            "Bu parçada hata var. Görüntüle ve onar ekranında kontrol edip onarabilirsiniz.",
+                        )
+                    };
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, color);
+                    ui.interact(dot.expand(4.0), ui.scope_id().with(("health", m.id)), egui::Sense::hover())
+                        .on_hover_text(hint);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::danger("").icon(Icon::Close).small()).on_hover_text("Kaldır").clicked() {
+                            actions.push(Action::Remove(m.id));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&m.name).strong()).truncate())
+                                .on_hover_text(m.path.display().to_string());
+                        });
+                    });
                 });
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    if fill {
+                        ui.label(RichText::new("Pay").color(theme::TEXT_DIM)).on_hover_text(
+                            "Bu parçanın tablada kaplayacağı alanın yüzdesi. 0 parçayı dışarıda bırakır.",
+                        );
+                        ui.add_sized(
+                            [84.0, 28.0],
+                            egui::DragValue::new(&mut m.share)
+                                .range(0.0..=100.0)
+                                .speed(0.5)
+                                .max_decimals(1)
+                                .prefix("%"),
+                        );
+                    } else {
+                        ui.label(RichText::new("Adet").color(theme::TEXT_DIM));
+                        theme::stepper(ui, &mut m.count, 999);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.1} mm yükseklik", m.report.bounds.size().z))
+                                .color(theme::TEXT_DIM),
+                        );
+                    });
+                });
+                if i + 1 < count {
+                    ui.separator();
+                }
+            }
+            let total: f32 = self.arrange.ws.models.iter().map(|m| m.share).sum();
+            if fill && !self.arrange.ws.models.is_empty() && (total - 100.0).abs() > 0.05 {
+                let text = if total > 0.0 {
+                    format!("Payların toplamı %{total:.0}; aralarındaki oran korunur.")
+                } else {
+                    "En az bir parçaya pay verin.".into()
+                };
+                ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+            }
+            if ui.add(Button::new("Parça ekle").icon(Icon::Plus).wide()).clicked() {
+                actions.push(Action::Add);
+            }
+        });
+
+        ui.add_space(6.0);
+        theme::section(ui, "Tabla ve yerleşim");
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let s = &mut self.settings;
+            egui::Grid::new("arrange-settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                let key = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                for (label, value) in ["Genişlik (X)", "Derinlik (Y)", "Yükseklik (Z)"].iter().zip(&mut s.plate_mm) {
+                    key(ui, label);
+                    ui.add_sized([110.0, 28.0], mm(value, 10.0..=1000.0, 0.5));
+                    ui.end_row();
+                }
+                key(ui, "Parça arası boşluk").on_hover_text("Parçalar arasında yatay düzlemde bırakılan en az mesafe.");
+                ui.add_sized([110.0, 28.0], mm(&mut s.gap_mm, 0.0..=50.0, 0.1));
                 ui.end_row();
-                ui.label("Parça arası boşluk (mm)");
-                ui.add(egui::DragValue::new(&mut s.gap_mm).range(0.0..=50.0).speed(0.1).max_decimals(2));
+                key(ui, "Kenar payı").on_hover_text("Parçalarla tabla kenarı arasındaki en az mesafe.");
+                ui.add_sized([110.0, 28.0], mm(&mut s.margin_mm, 0.0..=50.0, 0.1));
                 ui.end_row();
-                ui.label("Kenar payı (mm)");
-                ui.add(egui::DragValue::new(&mut s.margin_mm).range(0.0..=50.0).speed(0.1).max_decimals(2));
-                ui.end_row();
-                ui.label("Döndürme");
+                key(ui, "Döndürme").on_hover_text(
+                    "Parçalar yalnızca dikey eksen etrafında döndürülür. Serbest seçeneğinde Hoylu her parça için \
+                     en uygun açıyı 5°'lik adımlarla kendisi seçer; dizim biraz daha uzun sürer.",
+                );
                 let label = |steps: u32| match steps {
-                    1 => "Yok",
+                    1 => "Döndürme yok",
                     8 => "45° adımlarla",
+                    nesting::FREE_ROTATION => "Serbest (her açı)",
                     _ => "90° adımlarla",
                 };
-                egui::ComboBox::from_id_salt("rotation").selected_text(label(s.rotation_steps)).show_ui(ui, |ui| {
-                    for steps in [1, 4, 8] {
-                        ui.selectable_value(&mut s.rotation_steps, steps, label(steps));
-                    }
-                });
+                egui::ComboBox::from_id_salt("rotation").width(170.0).selected_text(label(s.rotation_steps)).show_ui(
+                    ui,
+                    |ui| {
+                        for steps in [1, 4, 8, nesting::FREE_ROTATION] {
+                            ui.selectable_value(&mut s.rotation_steps, steps, label(steps));
+                        }
+                    },
+                );
                 ui.end_row();
             });
+        });
 
-            ui.separator();
-            let copies: usize = self.models.iter().map(|m| m.count).sum();
-            ui.horizontal(|ui| {
-                if self.arrange.running {
-                    ui.spinner();
-                    ui.label("Diziliyor…");
-                } else if ui.add_enabled(copies > 0 && self.loading.is_empty(), egui::Button::new("Diz")).clicked() {
-                    start = true;
-                }
-                ui.weak(format!("{copies} parça"));
+        ui.add_space(6.0);
+        let copies: usize = self.arrange.ws.models.iter().map(|m| m.count).sum();
+        let any = self.arrange.ws.models.iter().any(|m| wanted(m, fill));
+        if self.arrange.running {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT));
+                    ui.label(RichText::new("Diziliyor…").strong());
+                });
             });
-
-            let stale = self.is_stale();
-            if let Some(result) = &self.arrange.result {
-                if stale {
-                    ui.colored_label(Color32::from_rgb(230, 180, 60), "Ayarlar veya adetler değişti; yeniden dizin.");
-                }
-                for &part in &result.layout.too_large {
-                    let name = self.models.iter().find(|m| m.id == result.parts[part]).map_or("?", |m| &m.name);
-                    ui.colored_label(Color32::LIGHT_RED, format!("Tablaya sığmıyor: {name}"));
-                }
-                ui.label(format!("{} tabla", result.layout.plates.len()));
-                for (k, plate) in result.layout.plates.iter().enumerate() {
-                    ui.label(format!(
-                        "Tabla {}: {} parça · en yüksek {:.1} mm",
-                        k + 1,
-                        plate.placements.len(),
-                        plate.height
-                    ));
-                }
-                let enabled = !stale && !result.layout.plates.is_empty();
-                if ui.add_enabled(enabled, egui::Button::new("Tablaları STL olarak kaydet…")).clicked() {
-                    save = true;
-                }
-                for path in &self.arrange.saved {
-                    ui.weak(path.display().to_string());
-                }
+        } else {
+            let ready = any && self.arrange.ws.loading.is_empty();
+            let label = if fill { "Tablayı doldur".to_owned() } else { format!("Diz ({copies} parça)") };
+            let button = Button::primary(&label).icon(Icon::Plates).wide().height(46.0);
+            if ui.add_enabled(ready, button).clicked() {
+                actions.push(Action::Arrange);
             }
+        }
 
-            if !self.errors.is_empty() {
-                ui.separator();
-                for error in &self.errors {
-                    ui.colored_label(Color32::LIGHT_RED, error);
+        self.result_ui(ui, actions);
+    }
+
+    fn result_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let stale = self.is_stale();
+        let Some(result) = &self.arrange.result else { return };
+        ui.add_space(6.0);
+        theme::section(ui, "Sonuç");
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if stale {
+                theme::pill(ui, theme::WARNING, "Ayarlar değişti, yeniden dizin");
+            }
+            let placed: usize = result.layout.plates.iter().map(|p| p.placements.len()).sum();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} tabla", result.layout.plates.len())).font(theme::bold(20.0)));
+                ui.label(RichText::new(format!("{placed} parça yerleşti")).color(theme::TEXT_DIM));
+            });
+            for &part in &result.layout.too_large {
+                let name = self.arrange.ws.models.iter().find(|m| m.id == result.parts[part]).map_or("?", |m| &m.name);
+                theme::dot_label(
+                    ui,
+                    theme::DANGER,
+                    RichText::new(format!("Tablaya sığmıyor: {name}")).color(theme::DANGER),
+                );
+            }
+            if result.key.fill {
+                self.shares_ui(ui, result);
+            }
+            egui::Grid::new("plates").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                for (k, plate) in result.layout.plates.iter().enumerate() {
+                    ui.label(RichText::new(format!("Tabla {}", k + 1)).strong());
+                    ui.label(
+                        RichText::new(format!("{} parça · en yüksek {:.1} mm", plate.placements.len(), plate.height))
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.end_row();
+                }
+            });
+            let enabled = !stale && !result.layout.plates.is_empty();
+            let save = Button::primary("Tablaları STL olarak kaydet…").icon(Icon::Save).wide().height(42.0);
+            let hint = "Her tablayı ayrı bir dosyaya yazar: tabla-1.stl, tabla-2.stl …";
+            if ui.add_enabled(enabled, save).on_hover_text(hint).clicked() {
+                actions.push(Action::Save);
+            }
+            if !self.arrange.saved.is_empty() {
+                ui.label(RichText::new("Kaydedilen dosyalar").small().color(theme::SUCCESS));
+                for path in &self.arrange.saved {
+                    ui.label(RichText::new(path.display().to_string()).small().color(theme::TEXT_DIM));
                 }
             }
         });
-        if start {
-            let ctx = ui.ctx().clone();
-            self.start_arrange(&ctx);
-        }
-        if save {
-            self.save_plates();
-        }
+    }
+
+    /// Copies of each part on the filled plate and the share of area they take.
+    fn shares_ui(&self, ui: &mut egui::Ui, result: &Arranged) {
+        let layout = &result.layout;
+        let counts = layout.counts(0, result.parts.len());
+        let area = |i: usize| counts[i] as f32 * layout.areas.get(i).copied().unwrap_or(0.0);
+        let total: f32 = (0..counts.len()).map(area).sum();
+        egui::Grid::new("shares").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (i, id) in result.parts.iter().enumerate() {
+                let name = self.arrange.ws.models.iter().find(|m| m.id == *id).map_or("?", |m| &m.name);
+                ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                ui.label(format!("{} adet", counts[i]));
+                let share = if total > 0.0 { area(i) / total * 100.0 } else { 0.0 };
+                ui.label(RichText::new(format!("%{share:.0} alan")).color(theme::TEXT_DIM));
+                ui.end_row();
+            }
+        });
     }
 
     /// One binary STL per plate, in plate coordinates, so a slicer that centres
     /// the file still keeps every part where the layout put it.
     fn save_plates(&mut self) {
         let Some(result) = &self.arrange.result else { return };
+        let models = &self.arrange.ws.models;
         let mut dialog = rfd::FileDialog::new();
-        if let Some(dir) = self.models.first().and_then(|m| m.path.parent()) {
+        if let Some(dir) = models.first().and_then(|m| m.path.parent()) {
             dialog = dialog.set_directory(dir);
         }
         let Some(dir) = dialog.pick_folder() else { return };
         let meshes: Option<Vec<&Mesh>> =
-            result.parts.iter().map(|id| self.models.iter().find(|m| m.id == *id).map(|m| m.mesh.as_ref())).collect();
+            result.parts.iter().map(|id| models.iter().find(|m| m.id == *id).map(|m| m.mesh.as_ref())).collect();
         let Some(meshes) = meshes else {
-            self.errors.push("Dizimdeki bir model kaldırılmış; yeniden dizin.".into());
+            self.errors.push("Dizimdeki bir parça kaldırılmış; yeniden dizin.".into());
             return;
         };
         let mut saved = Vec::new();
@@ -288,6 +514,15 @@ impl HoyluApp {
         }
         self.arrange.saved = saved;
     }
+}
+
+/// Whether a part takes part in the layout: copies to place, or a share of the plate.
+fn wanted(m: &Model, fill: bool) -> bool {
+    if fill { m.share > 0.0 } else { m.count > 0 }
+}
+
+fn mm(value: &mut f32, range: std::ops::RangeInclusive<f32>, speed: f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).range(range).speed(speed).max_decimals(2).suffix(" mm")
 }
 
 fn to_screen(rect: Rect, ndc: Vec4) -> Pos2 {
