@@ -95,15 +95,18 @@ jobs:
           if (Test-Path "$dir\hoylu-cli.exe") { throw "0.1 leftover hoylu-cli.exe not removed" }
           $path = (Get-ItemProperty HKCU:\Environment).Path
           if (-not ($path -split ';' -contains $dir)) { throw "install folder not in user PATH: $path" }
-          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\SendTo\Hoylu ile tablaya diz.lnk")) { throw "Send to shortcut missing" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\SendTo\HoyluPP ile tablaya diz.lnk")) { throw "Send to shortcut missing" }
+          $programs = [Environment]::GetFolderPath('Programs')
+          if (-not (Test-Path "$programs\HoyluPP.lnk") -or (Test-Path "$programs\Hoylu.lnk")) { throw "Start menu shortcut migration failed" }
+          if ((Get-ItemProperty 'HKCU:\Software\Classes\Applications\hoylu-app.exe').FriendlyAppName -ne 'HoyluPP') { throw "Open with name mismatch" }
           # Version information embedded at build time, as Explorer and security prompts read it.
           foreach ($f in 'hoylu.exe', 'hoylu-app.exe', 'hoylu_thumbnailer.dll') {
             $info = (Get-Item "$dir\$f").VersionInfo
             Write-Host "$f : $($info.ProductName) $($info.ProductVersion) / $($info.CompanyName) / $($info.FileDescription)"
-            if ($info.ProductName -ne 'Hoylu' -or -not $info.CompanyName) { throw "$f has no version information" }
+            if ($info.ProductName -ne 'HoyluPP' -or -not $info.CompanyName) { throw "$f has no version information" }
           }
           $setupInfo = (Get-Item dist\hoylu-setup.exe).VersionInfo
-          if ($setupInfo.ProductName -ne 'Hoylu') { throw "Installer has no version information" }
+          if ($setupInfo.ProductName -ne 'HoyluPP') { throw "Installer has no version information" }
           $version = & "$dir\hoylu.exe" --version
           if ($LASTEXITCODE -ne 0 -or $version -notmatch '^hoylu (\d+\.\d+\.\d+)$') { throw "Invalid version: $version" }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne ($version -replace '^hoylu ', 'v')) { throw "Tag mismatch: $version" }
@@ -111,7 +114,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "update failed" }
           & "$dir\hoylu.exe" arrange testdata\destekli.stl:6 --plate 120x80 --out plates
           if ($LASTEXITCODE -ne 0) { throw "arrange failed" }
-          if ((Get-ChildItem plates\tabla-*.stl).Count -ne 3) { throw "Expected three plates" }
+          if (-not (Test-Path plates\tabla.stl) -or (Get-ChildItem plates\*.stl).Count -ne 1) { throw "Expected one plate" }
           & "$dir\hoylu.exe" shell-thumb testdata\destekli.stl installed-thumb.png
           if ($LASTEXITCODE -ne 0) { throw "shell-thumb failed" }
       - uses: actions/upload-artifact@v4

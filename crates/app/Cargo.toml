@@ -20,6 +20,7 @@ mesh-repair.workspace = true
 nesting.workspace = true
 rfd.workspace = true
 serde.workspace = true
+support.workspace = true
 png.workspace = true
 
 [build-dependencies]

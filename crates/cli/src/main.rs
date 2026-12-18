@@ -11,13 +11,14 @@ use mesh_repair::Outcome;
 mod arrange;
 #[cfg(windows)]
 mod shell;
+mod support;
 mod update;
 #[cfg(windows)]
 mod winpath;
 
 /// `hoylu` alone opens the app; `hoylu model.stl` opens it with files.
 #[derive(Parser)]
-#[command(name = "hoylu", version, about = "Reçine baskı için STL görüntüleme, onarım ve tabla dizimi")]
+#[command(name = "hoylu", version, about = concat!(env!("PRODUCT_NAME"), " · Reçine baskı için STL görüntüleme, onarım ve tabla dizimi"))]
 #[command(args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
@@ -46,8 +47,11 @@ enum Command {
         #[arg(long)]
         no_fill: bool,
     },
-    /// Parçaları tablaya dizer ve her tablayı ayrı STL olarak kaydeder.
+    /// Parçaları tek tablaya dizer ve tablayı STL olarak kaydeder; sığmayan adetler için uyarır.
     Arrange(arrange::Args),
+    /// Kuyumculuk destek motoru (geliştirme aşamasında).
+    #[command(subcommand)]
+    Support(support::Command),
     /// Yeni sürüm varsa indirip kurar.
     Update,
     /// Dosya simgesinde görünecek önizlemeyi PNG olarak kaydeder.
@@ -89,6 +93,7 @@ fn main() -> Result<()> {
             repair_file(&input, &output, &options)?;
         }
         Command::Arrange(args) => arrange::run(&args)?,
+        Command::Support(command) => support::run(&command)?,
         Command::Update => update::run()?,
         Command::Thumb { input, output, size } => {
             let start = Instant::now();

@@ -3,7 +3,7 @@
 // icon for programs, so Explorer, Task Manager and Windows security prompts
 // show what the file is instead of a nameless binary.
 
-const PRODUCT: &str = "Hoylu";
+const PRODUCT: &str = "HoyluPP";
 const PUBLISHER: &str = "Hoylu";
 const COPYRIGHT: &str = "GPL-3.0-or-later, github.com/AlihanHoylu/hoylu-stl-viewer";
 const COMMENTS: &str = "Reçine baskı için STL görüntüleme, onarım ve tabla dizimi";
@@ -18,6 +18,7 @@ enum FileKind {
 /// `file_name` is the built file, such as hoylu.exe; the description is what
 /// Task Manager and the file's properties show.
 fn embed_windows_resource(file_name: &str, description: &str, kind: FileKind) {
+    println!("cargo:rustc-env=PRODUCT_NAME={PRODUCT}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../scripts/windows_resource.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

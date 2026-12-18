@@ -1,9 +1,11 @@
-//! The app has three screens: the main menu, "Görüntüle ve onar" (view, check
-//! and repair one model) and "Tabla dizimi" (lay parts out on plates). The two
-//! work screens keep their own models and camera.
+//! The app has three screens: the main menu, "Model hazırlama" (view, check,
+//! repair and support one model) and "Tabla dizimi" (lay parts out on
+//! plates). The two work screens keep their own models and camera.
 
 mod arrange;
 mod home;
+mod preferences;
+mod support_panel;
 mod viewer;
 mod viewport;
 
@@ -34,6 +36,11 @@ const MAX_RECENT: usize = 8;
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    theme: egui::ThemePreference,
+    animate_home: bool,
+    show_recent: bool,
+    show_axes: bool,
+    orthographic: bool,
     /// Build volume X, Y, Z in mm, centred on the origin.
     plate_mm: [f32; 3],
     show_plate: bool,
@@ -54,6 +61,11 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            theme: egui::ThemePreference::Light,
+            animate_home: true,
+            show_recent: true,
+            show_axes: true,
+            orthographic: false,
             plate_mm: [200.0, 125.0, 200.0],
             show_plate: true,
             show_defects: true,
@@ -76,9 +88,9 @@ pub enum Screen {
 impl Screen {
     fn title(self) -> &'static str {
         match self {
-            Screen::Home => "Hoylu",
-            Screen::Viewer => "Hoylu · Görüntüle ve onar",
-            Screen::Arrange => "Hoylu · Tabla dizimi",
+            Screen::Home => env!("PRODUCT_NAME"),
+            Screen::Viewer => concat!(env!("PRODUCT_NAME"), " · Model hazırlama"),
+            Screen::Arrange => concat!(env!("PRODUCT_NAME"), " · Tabla dizimi"),
         }
     }
 }
@@ -128,15 +140,21 @@ enum Message {
     Loaded { screen: Screen, path: PathBuf, result: Result<(Mesh, Report), String>, elapsed: Duration },
     Repaired { id: ModelId, mesh: Mesh, report: Report, summary: mesh_repair::Summary },
     Arranged(arrange::Arranged),
+    Supported(Box<support_panel::Finished>),
 }
 
 pub struct HoyluApp {
     settings: Settings,
+    preferences: Option<preferences::Page>,
+    hide_model_panel: bool,
+    home_started: Option<f64>,
     screen: Screen,
     /// Screen whose name is in the window title.
     titled: Option<Screen>,
     viewer: Workspace,
     arrange: arrange::State,
+    /// Supports of the viewer's model.
+    supports: support_panel::State,
     next_id: ModelId,
     tx: Sender<Message>,
     rx: Receiver<Message>,
@@ -163,10 +181,14 @@ impl HoyluApp {
     ) -> anyhow::Result<Self> {
         let gpu = cc.wgpu_render_state.clone().context("wgpu başlatılamadı")?;
         SceneResources::install(&gpu);
-        theme::install(&cc.egui_ctx);
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        theme::install(&cc.egui_ctx, settings.theme);
         let (tx, rx) = channel();
         let mut app = HoyluApp {
-            settings: cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default(),
+            settings,
+            preferences: None,
+            hide_model_panel: false,
+            home_started: None,
             screen,
             titled: None,
             viewer: Workspace::default(),
@@ -174,6 +196,7 @@ impl HoyluApp {
                 auto_start: screen == Screen::Arrange && !files.is_empty(),
                 ..Default::default()
             },
+            supports: Default::default(),
             next_id: 0,
             tx,
             rx,
@@ -182,6 +205,8 @@ impl HoyluApp {
             uploaded_plate: None,
             screenshot: screenshot.map(|path| Screenshot { path, settled_frames: 0 }),
         };
+        app.viewer.camera.ortho = app.settings.orthographic;
+        app.arrange.ws.camera.ortho = app.settings.orthographic;
         app.fit(Screen::Viewer);
         app.fit(Screen::Arrange);
         app.viewer.camera.finish();
@@ -205,7 +230,7 @@ impl HoyluApp {
         if screen == Screen::Viewer && !paths.is_empty() {
             if paths.len() > 1 {
                 self.errors.push(format!(
-                    "Görüntüle ve onar ekranında tek dosya açılır; {} açıldı. Birden fazla dosya için Tabla dizimini \
+                    "Model hazırlama ekranında tek dosya açılır; {} açıldı. Birden fazla dosya için Tabla dizimini \
                      kullanın.",
                     file_name(&paths[0])
                 ));
@@ -234,18 +259,20 @@ impl HoyluApp {
         }
     }
 
-    /// Switches to `screen`, asking for files right away when it has none.
+    /// Resume an existing workspace or wait for a file selection before switching.
     fn enter(&mut self, screen: Screen, ctx: &egui::Context) {
-        self.screen = screen;
         if screen != Screen::Home && self.workspace(screen).is_empty() {
             self.pick_files(screen, ctx);
+        } else {
+            self.screen = screen;
         }
     }
 
     fn pick_files(&mut self, screen: Screen, ctx: &egui::Context) {
         let dialog = rfd::FileDialog::new().add_filter("STL", &["stl", "STL"]);
         let files = if screen == Screen::Arrange { dialog.pick_files() } else { dialog.pick_file().map(|f| vec![f]) };
-        if let Some(files) = files {
+        if let Some(files) = files.filter(|files| !files.is_empty()) {
+            self.screen = screen;
             self.open(screen, files, ctx);
         }
     }
@@ -316,6 +343,7 @@ impl HoyluApp {
                     self.arrange.result = Some(arranged);
                     self.fit(Screen::Arrange);
                 }
+                Message::Supported(finished) => self.support_finished(*finished),
             }
         }
     }
@@ -382,19 +410,20 @@ impl HoyluApp {
 
     /// Errors from loading and saving, with a button to dismiss them.
     fn errors_ui(&mut self, ui: &mut egui::Ui) {
+        let colors = theme::colors(ui);
         if self.errors.is_empty() {
             return;
         }
         let mut clear = false;
         Frame::new()
-            .fill(theme::DANGER.gamma_multiply(0.12))
-            .stroke(Stroke::new(1.0, theme::DANGER.gamma_multiply(0.5)))
+            .fill(colors.danger.gamma_multiply(0.12))
+            .stroke(Stroke::new(1.0, colors.danger.gamma_multiply(0.5)))
             .corner_radius(10)
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for error in &self.errors {
-                    ui.label(RichText::new(error).color(theme::DANGER));
+                    ui.label(RichText::new(error).color(colors.danger));
                 }
                 clear = ui.add(Button::ghost("Kapat").icon(Icon::Close).small()).clicked();
             });
@@ -408,6 +437,17 @@ impl HoyluApp {
 impl eframe::App for HoyluApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.preferences.is_none() && !ctx.egui_wants_keyboard_input() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+                self.preferences = Some(preferences::Page::General);
+            } else if self.screen != Screen::Home
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P))
+            {
+                self.settings.orthographic = !self.settings.orthographic;
+            }
+        }
+        self.viewer.camera.ortho = self.settings.orthographic;
+        self.arrange.ws.camera.ortho = self.settings.orthographic;
         self.receive();
         if self.arrange.auto_start && self.arrange.ws.loading.is_empty() {
             self.arrange.auto_start = false;
@@ -415,7 +455,7 @@ impl eframe::App for HoyluApp {
         }
         let dropped: Vec<PathBuf> =
             ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| is_stl(p)).collect());
-        if !dropped.is_empty() {
+        if self.preferences.is_none() && !dropped.is_empty() {
             if self.screen == Screen::Home {
                 // One file is for viewing; several are parts to lay out.
                 self.screen = if dropped.len() > 1 { Screen::Arrange } else { Screen::Viewer };
@@ -432,6 +472,11 @@ impl eframe::App for HoyluApp {
             Screen::Viewer => self.viewer_screen(ui),
             Screen::Arrange => self.arrange_screen(ui),
         }
+        if let Some(page) = &mut self.preferences
+            && preferences::show(&ctx, &mut self.settings, page)
+        {
+            self.preferences = None;
+        }
         if self.titled != Some(self.screen) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.screen.title().into()));
             self.titled = Some(self.screen);
@@ -446,8 +491,9 @@ impl eframe::App for HoyluApp {
 
 /// Bar across the top of a work screen: back to the menu, the screen's name, then `add`.
 fn top_bar(ui: &mut egui::Ui, id: &str, title: &str, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    let colors = theme::colors(ui);
     let mut home = false;
-    egui::Panel::top(id).frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
+    egui::Panel::top(id).frame(Frame::new().fill(colors.panel).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
         ui.horizontal(|ui| {
             home = ui.add(Button::ghost("Ana menü").icon(Icon::Home)).on_hover_text("Ana menüye dön").clicked();
             vertical_line(ui);
@@ -460,16 +506,18 @@ fn top_bar(ui: &mut egui::Ui, id: &str, title: &str, add: impl FnOnce(&mut egui:
 }
 
 fn vertical_line(ui: &mut egui::Ui) {
+    let colors = theme::colors(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(13.0, 24.0), egui::Sense::hover());
-    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, theme::BORDER_STRONG));
+    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, colors.border_strong));
 }
 
 fn status_bar(ui: &mut egui::Ui, id: &str, right: &str) {
-    egui::Panel::bottom(id).frame(Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+    let colors = theme::colors(ui);
+    egui::Panel::bottom(id).frame(Frame::new().fill(colors.bg).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(viewport::HINT).small().color(theme::TEXT_FAINT));
+            ui.label(RichText::new(viewport::HINT).small().color(colors.text_faint));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(right).small().color(theme::TEXT_DIM));
+                ui.label(RichText::new(right).small().color(colors.text_dim));
             });
         });
     });
@@ -477,11 +525,12 @@ fn status_bar(ui: &mut egui::Ui, id: &str, right: &str) {
 
 /// Left panel of a work screen.
 fn side_panel(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let colors = theme::colors(ui);
     egui::Panel::left(id)
         .resizable(true)
-        .default_size(372.0)
+        .default_size(if id == "viewer-model" { 334.0 } else { 372.0 })
         .size_range(300.0..=620.0)
-        .frame(Frame::new().fill(theme::PANEL).inner_margin(Margin::same(14)))
+        .frame(Frame::new().fill(colors.panel).inner_margin(Margin::same(14)))
         .show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;

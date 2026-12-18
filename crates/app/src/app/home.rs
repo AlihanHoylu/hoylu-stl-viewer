@@ -1,58 +1,77 @@
 //! Main menu shown when the app starts without files.
 
-use std::path::PathBuf;
+mod illustration;
 
-use eframe::egui::text::{LayoutJob, TextWrapping};
+use std::path::Path;
+
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    self, Align, Align2, Frame, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Stroke, StrokeKind, UiBuilder,
-    pos2, vec2,
+    self, Align, Align2, Color32, Frame, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Stroke, StrokeKind,
+    Ui, UiBuilder, pos2, vec2,
 };
 
-use super::{HoyluApp, Screen, file_name};
+use super::{HoyluApp, Screen, file_name, preferences};
 use crate::theme::{self, Button, Icon};
 
-const CARD_HEIGHT: f32 = 236.0;
-const RECENT_ROW: f32 = 50.0;
+const HEADER_HEIGHT: f32 = 64.0;
+const CARD_HEIGHT: f32 = 232.0;
+const RECENT_ROW: f32 = 68.0;
 const RECENT_SHOWN: usize = 6;
 
 impl HoyluApp {
-    pub(super) fn home_screen(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn home_screen(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let colors = theme::colors(ui);
         let mut go = None;
         let mut open_recent = None;
         let mut forget = false;
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+        if self.preferences.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
             go = Some(Screen::Viewer);
         }
-        egui::CentralPanel::default().frame(Frame::new().fill(theme::BG)).show(ui, |ui| {
-            let full = ui.max_rect();
-            // As many recent files as fit above the version line.
-            let room = full.height() - (96.0 + 36.0 + CARD_HEIGHT + 56.0 + 2.0 * 32.0 + 40.0);
-            let rows = ((room / RECENT_ROW).floor().max(0.0) as usize).min(RECENT_SHOWN);
-            let recent: Vec<PathBuf> =
-                self.settings.recent.iter().filter(|p| p.is_file()).take(rows).cloned().collect();
-            let width = (full.width() - 64.0).clamp(320.0, 860.0);
-            let recent_h = if recent.is_empty() { 0.0 } else { 56.0 + recent.len() as f32 * RECENT_ROW };
-            let content_h = 96.0 + 36.0 + CARD_HEIGHT + recent_h;
-            let top = ((full.height() - content_h) * 0.42).max(32.0);
-            let column = Rect::from_min_size(pos2(full.center().x - width / 2.0, full.top() + top), vec2(width, content_h));
-            let mut ui = ui.new_child(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
 
-            header(&mut ui);
-            ui.add_space(36.0);
+        // Start on the first menu frame. Returning from a workspace skips the intro.
+        let now = ui.input(|i| i.time);
+        let elapsed = (now - *self.home_started.get_or_insert(now)) as f32;
+        let intro = if self.settings.animate_home && self.screenshot.is_none() {
+            (elapsed / 0.48).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if intro < 1.0 {
+            ctx.request_repaint();
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(colors.bg)).show(ui, |ui| {
+            let full = ui.max_rect();
+            let width = (full.width() - 64.0).clamp(320.0, 880.0);
+            let main_h = HEADER_HEIGHT + 32.0 + CARD_HEIGHT;
+            let recent_header = 28.0 + 30.0 + 10.0;
+            // Keep the last row clear of the version even at minimum window height.
+            let room = full.height() - main_h - recent_header - 96.0;
+            let limit =
+                if self.settings.show_recent { (2 * (room / RECENT_ROW) as usize).min(RECENT_SHOWN) } else { 0 };
+            let recent: Vec<_> = self.settings.recent.iter().filter(|p| p.is_file()).take(limit).collect();
+            let recent_h =
+                if recent.is_empty() { 0.0 } else { recent_header + recent.len().div_ceil(2) as f32 * RECENT_ROW };
+            let content_h = main_h + recent_h;
+            let top = ((full.height() - content_h) * 0.42).max(24.0);
+            let offset = 14.0 * (1.0 - intro).powi(3);
+            let origin = pos2(full.center().x - width / 2.0, full.top() + top + offset);
+            let column = Rect::from_min_size(origin, vec2(width, content_h));
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(column).layout(Layout::top_down(Align::Min)));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_opacity(1.0 - (1.0 - intro).powi(4));
+
+            if header(&mut ui) {
+                self.preferences = Some(preferences::Page::General);
+            }
+            ui.add_space(32.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                let w = (width - 16.0) / 2.0;
-                let viewer = self.viewer.models.len();
-                let footer = if viewer > 0 { format!("{viewer} model açık, devam et") } else { "STL dosyası seç".into() };
-                let text = "STL dosyasını açın; açık kenarları, delikleri ve ters yüzleri görün, tek tıkla onarıp kaydedin.";
-                if menu_card(ui, w, Icon::Cube, "Görüntüle ve onar", text, &footer).clicked() {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                let w = (width - 20.0) / 2.0;
+                if menu_card(ui, w, Screen::Viewer, self.viewer.models.len(), intro).clicked() {
                     go = Some(Screen::Viewer);
                 }
-                let parts = self.arrange.ws.models.len();
-                let footer = if parts > 0 { format!("{parts} parça hazır, devam et") } else { "Parçaları seç".into() };
-                let text = "Parçaları adetleriyle, birbirine değmeden tablalara dizin ve her tablayı ayrı STL olarak kaydedin.";
-                if menu_card(ui, w, Icon::Plates, "Tabla dizimi", text, &footer).clicked() {
+                if menu_card(ui, w, Screen::Arrange, self.arrange.ws.models.len(), intro).clicked() {
                     go = Some(Screen::Arrange);
                 }
             });
@@ -60,23 +79,33 @@ impl HoyluApp {
             if !recent.is_empty() {
                 ui.add_space(28.0);
                 ui.horizontal(|ui| {
-                    theme::section(ui, "Son açılanlar");
+                    ui.label(RichText::new("Son açılanlar").font(theme::bold(16.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        forget = ui.add(Button::ghost("Listeyi temizle").small()).clicked();
+                        forget = ui.add(Button::ghost("Listeyi temizle").icon(Icon::Trash).small()).clicked();
                     });
                 });
-                for path in &recent {
-                    if recent_row(&mut ui, width, path).clicked() {
-                        open_recent = Some(path.clone());
-                    }
+                ui.add_space(10.0);
+                for pair in recent.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        for &path in pair {
+                            if recent_file(ui, (width - 20.0) / 2.0, path).clicked() {
+                                open_recent = Some(path.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
                 }
             }
         });
-        let painter = ui.painter();
-        let version = format!("Hoylu {} · GPL-3.0 · açık kaynak", env!("CARGO_PKG_VERSION"));
-        let bottom = ui.max_rect().center_bottom() - vec2(0.0, 16.0);
-        painter.text(bottom, Align2::CENTER_BOTTOM, version, theme::regular(12.5), theme::TEXT_FAINT);
 
+        let version = concat!(env!("PRODUCT_NAME"), " ", env!("CARGO_PKG_VERSION"));
+        let bottom = ui.max_rect().center_bottom() - vec2(0.0, 16.0);
+        ui.painter().text(bottom, Align2::CENTER_BOTTOM, version, theme::regular(12.5), colors.text_faint);
+
+        if self.preferences.is_some() {
+            return;
+        }
         if forget {
             self.settings.recent.clear();
         }
@@ -89,76 +118,112 @@ impl HoyluApp {
     }
 }
 
-fn header(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 18.0;
-        let (logo, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(logo, 16, theme::ACCENT);
-        theme::paint_icon(
-            painter,
-            Icon::Cube,
-            Rect::from_center_size(logo.center(), vec2(34.0, 34.0)),
-            egui::Color32::WHITE,
-        );
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new("Hoylu").font(theme::bold(34.0)));
-            ui.label(
-                RichText::new("Reçine baskı için STL görüntüleme, onarım ve tabla dizimi")
-                    .size(16.0)
-                    .color(theme::TEXT_DIM),
-            );
-        });
-    });
+fn header(ui: &mut Ui) -> bool {
+    let colors = theme::colors(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
+    // Three print layers with the H cut into the top face.
+    let at = |x, y| rect.min + vec2(x, y);
+    let painter = ui.painter();
+    for (y, ink) in [(37.0, colors.accent_text), (25.0, colors.accent), (13.0, Color32::from_rgb(26, 173, 190))] {
+        for (x, shade) in [(2.0, ink), (62.0, ink.lerp_to_gamma(Color32::BLACK, 0.16))] {
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(x, y), at(32.0, y + 15.0), at(32.0, y + 23.0), at(x, y + 8.0)],
+                shade,
+                Stroke::NONE,
+            ));
+        }
+    }
+    painter.add(egui::Shape::convex_polygon(
+        vec![at(2.0, 13.0), at(32.0, -2.0), at(62.0, 13.0), at(32.0, 28.0)],
+        Color32::from_rgb(26, 173, 190),
+        Stroke::NONE,
+    ));
+    for (a, b) in [(at(18.0, 13.0), at(32.0, 6.0)), (at(32.0, 20.0), at(46.0, 13.0)), (at(25.0, 9.5), at(39.0, 16.5))] {
+        painter.line_segment([a, b], Stroke::new(3.0, Color32::WHITE));
+    }
+
+    let mut title = LayoutJob::default();
+    let name = env!("PRODUCT_NAME");
+    let brand = name.trim_end_matches("PP");
+    title.append(brand, 0.0, TextFormat::simple(theme::bold(34.0), colors.text));
+    title.append(&name[brand.len()..], 0.0, TextFormat::simple(theme::bold(34.0), colors.accent_text));
+    let mut labels = ui.new_child(
+        UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(80.0, 1.0), vec2(240.0, HEADER_HEIGHT))),
+    );
+    labels.label(title);
+    labels.label(RichText::new("Print Preparation").size(16.0).color(colors.text_dim));
+
+    let settings = Rect::from_center_size(rect.right_center() - vec2(58.0, 0.0), vec2(116.0, 38.0));
+    ui.place(settings, Button::new("Ayarlar").icon(Icon::Settings).width(116.0).height(38.0)).clicked()
 }
 
-fn menu_card(ui: &mut egui::Ui, width: f32, icon: Icon, title: &str, text: &str, footer: &str) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    let (fill, stroke) = if hovered {
-        (theme::SURFACE_HOVER, Stroke::new(1.5, theme::ACCENT))
-    } else {
-        (theme::SURFACE, Stroke::new(1.0, theme::BORDER))
+fn menu_card(ui: &mut Ui, width: f32, screen: Screen, count: usize, intro: f32) -> Response {
+    let colors = theme::colors(ui);
+    let (icon, accent, title, text, footer) = match screen {
+        Screen::Viewer => (
+            Icon::Cube,
+            colors.accent_text,
+            "Model hazırlama",
+            "STL modelindeki açık kenarları, delikleri ve ters yüzleri bulun. Tek tıkla onarın ve baskı için destekleyin.",
+            if count > 0 { "Modele devam et".to_owned() } else { "STL dosyası seç".to_owned() },
+        ),
+        Screen::Arrange => (
+            Icon::Plates,
+            colors.teal,
+            "Tabla dizimi",
+            "Parça adetlerini belirleyin. Modelleri otomatik olarak tek tablaya dizin ve STL olarak kaydedin.",
+            if count > 0 { format!("{count} parça ile devam et") } else { "Parçaları seç".to_owned() },
+        ),
+        Screen::Home => unreachable!(),
     };
-    painter.rect(rect, 14, fill, stroke, StrokeKind::Inside);
-    let pad = 26.0;
-    let left = rect.left() + pad;
-    theme::icon_badge(painter, pos2(left + 28.0, rect.top() + pad + 28.0), 28.0, icon);
-    painter.text(pos2(left, rect.top() + pad + 76.0), Align2::LEFT_TOP, title, theme::bold(21.0), theme::TEXT);
-    let galley = painter.layout(text.to_owned(), theme::regular(14.5), theme::TEXT_DIM, width - 2.0 * pad);
-    painter.galley(pos2(left, rect.top() + pad + 110.0), galley, theme::TEXT_DIM);
-    let y = rect.bottom() - pad - 8.0;
-    let galley = painter.layout_no_wrap(footer.to_owned(), theme::bold(14.5), theme::ACCENT_TEXT);
-    let footer_w = galley.size().x;
-    painter.galley(pos2(left, y - galley.size().y / 2.0), galley, theme::ACCENT_TEXT);
-    let arrow =
-        Rect::from_center_size(pos2(left + footer_w + 16.0 + if hovered { 4.0 } else { 0.0 }, y), vec2(15.0, 15.0));
-    theme::paint_icon(painter, Icon::ArrowRight, arrow, theme::ACCENT_TEXT);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
+    let hover = ui.ctx().animate_bool(response.id, response.hovered() || response.has_focus());
+    let painter = ui.painter();
+    let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(10) };
+    painter.add(shadow.as_shape(rect, 16));
+    let stroke = Stroke::new(1.0 + 0.5 * hover, colors.border.lerp_to_gamma(accent, hover));
+    painter.rect(rect, 16, colors.surface, stroke, StrokeKind::Inside);
+    let start = rect.min + vec2(26.0, 24.0);
+    let badge = Rect::from_min_size(start, vec2(46.0, 46.0));
+    painter.rect_filled(badge, 13, accent.gamma_multiply(0.11));
+    theme::paint_icon(painter, icon, Rect::from_center_size(badge.center(), vec2(25.0, 25.0)), accent);
+    illustration::paint(painter, rect.right_top() + vec2(-95.0, 60.0), screen, accent, intro, hover);
+
+    painter.text(start + vec2(0.0, 63.0), Align2::LEFT_TOP, title, theme::bold(21.0), colors.text);
+    let galley = painter.layout(text.to_owned(), theme::regular(14.5), colors.text_dim, width - 52.0);
+    painter.galley(start + vec2(0.0, 96.0), galley, colors.text_dim);
+    let pos = pos2(start.x, rect.bottom() - 34.0);
+    let label = painter.text(pos, Align2::LEFT_CENTER, footer, theme::bold(14.5), accent);
+    let arrow = Rect::from_center_size(label.right_center() + vec2(16.0 + hover * 4.0, 0.0), vec2(16.0, 16.0));
+    theme::paint_icon(painter, Icon::ArrowRight, arrow, accent);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn recent_row(ui: &mut egui::Ui, width: f32, path: &std::path::Path) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, RECENT_ROW - 4.0), Sense::click());
+fn recent_file(ui: &mut Ui, width: f32, path: &Path) -> Response {
+    let colors = theme::colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, RECENT_ROW - 10.0), Sense::click());
     let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, 10, theme::SURFACE);
+    let active = response.hovered() || response.has_focus();
+    let border = if active { colors.accent_text } else { colors.border };
+    let fill = if active { colors.surface_hover } else { colors.surface };
+    painter.rect(rect, 12, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let badge = Rect::from_center_size(rect.left_center() + vec2(34.0, 0.0), vec2(40.0, 30.0));
+    painter.rect_filled(badge, 7, colors.accent.gamma_multiply(0.10));
+    painter.text(badge.center(), Align2::CENTER_CENTER, "STL", theme::bold(12.0), colors.accent_text);
+    let name = file_name(path);
+    let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+    let text_w = width - 108.0;
+    let title = elided(painter, &name, theme::bold(14.5), colors.text, text_w);
+    let subtitle = elided(painter, &folder, theme::regular(12.5), colors.text_faint, text_w);
+    painter.galley(rect.min + vec2(67.0, 10.0), title, colors.text);
+    painter.galley(rect.min + vec2(67.0, 31.0), subtitle, colors.text_faint);
+    if active {
+        let arrow = Rect::from_center_size(rect.right_center() - vec2(23.0, 0.0), vec2(16.0, 16.0));
+        theme::paint_icon(painter, Icon::ArrowRight, arrow, colors.accent_text);
     }
-    let icon = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(20.0, 20.0));
-    theme::paint_icon(painter, Icon::Cube, icon, if response.hovered() { theme::ACCENT_TEXT } else { theme::TEXT_DIM });
-    let text_left = rect.left() + 52.0;
-    let text_w = rect.right() - text_left - 110.0;
-    let name = elided(painter, &file_name(path), theme::bold(14.5), theme::TEXT, text_w);
-    painter.galley(pos2(text_left, rect.top() + 5.0), name, theme::TEXT);
-    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-    let folder = elided(painter, &folder, theme::regular(12.5), theme::TEXT_FAINT, text_w);
-    painter.galley(pos2(text_left, rect.top() + 25.0), folder, theme::TEXT_FAINT);
-    if response.hovered() {
-        let pos = pos2(rect.right() - 16.0, rect.center().y);
-        painter.text(pos, Align2::RIGHT_CENTER, "Görüntüle", theme::bold(14.0), theme::ACCENT_TEXT);
-    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(path.display().to_string())
 }
 

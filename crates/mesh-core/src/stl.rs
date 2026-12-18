@@ -175,7 +175,7 @@ impl<R: BufRead> Tokens<R> {
 /// Writes a binary STL. Facet normals are recomputed from the vertices.
 pub fn write_binary<W: Write>(mut w: W, triangles: impl ExactSizeIterator<Item = Triangle>) -> io::Result<()> {
     let mut header = [0u8; 80];
-    let tag = b"binary STL written by hoylu";
+    let tag = b"binary STL written by HoyluPP";
     header[..tag.len()].copy_from_slice(tag);
     w.write_all(&header)?;
     let count = u32::try_from(triangles.len())

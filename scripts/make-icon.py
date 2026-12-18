@@ -1,4 +1,4 @@
-"""Draws the Hoylu icon (the cube on the blue tile from the main menu) with the standard library only.
+"""Draws the HoyluPP icon (the layered H from the main menu) with the standard library only.
 
     python3 scripts/make-icon.py assets
 
@@ -7,9 +7,10 @@ hoylu.png (256 px, the window icon).
 """
 import math, os, struct, sys, zlib
 
-TOP, BOTTOM = (82, 146, 250), (48, 108, 228)
-CUBE = [(0.5, 0.08), (0.88, 0.29), (0.88, 0.71), (0.5, 0.92), (0.12, 0.71), (0.12, 0.29)]
-INNER = [((0.12, 0.29), (0.5, 0.5)), ((0.5, 0.5), (0.88, 0.29)), ((0.5, 0.5), (0.5, 0.92))]
+# Same 64-unit drawing as app/home.rs, centered in a transparent square.
+LAYERS = [(26, 173, 190), (35, 94, 211), (29, 84, 197)]
+SHADOWS = [tuple(round(c * 0.84) for c in color) for color in LAYERS]
+LETTER = [((-14, 15), (0, 8)), ((0, 22), (14, 15)), ((-7, 11.5), (7, 18.5))]
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 
 
@@ -20,35 +21,45 @@ def segment_distance(p, a, b):
     return math.hypot(ax - bx * t, ay - by * t)
 
 
-def render(n):
-    """RGBA rows, straight alpha. Edges are anti-aliased from signed distances."""
-    margin = 0 if n <= 32 else n * 0.03
-    side = n - 2 * margin
-    radius = side * 0.22
-    # Small icons get a larger, bolder cube so it still reads at 16 px.
-    cube = side * (0.66 if n <= 24 else 0.6)
-    width = max(1.5, cube / 9.0)
-    origin = (n - cube) / 2.0
-    point = lambda u: (origin + u[0] * cube, origin + u[1] * cube)
-    segments = [(point(CUBE[i]), point(CUBE[(i + 1) % len(CUBE)])) for i in range(len(CUBE))]
-    segments += [(point(a), point(b)) for a, b in INNER]
+def sample(x, y, weight):
+    # x is relative to the vertical seam. The top diamond is centered at (0, 15).
+    slope = abs(x) * 0.5
+    if slope > 15 or y < slope:
+        return None
+    depth = y - (30 - slope)
+    if depth < 0:
+        if any(segment_distance((x, y), a, b) <= weight for a, b in LETTER):
+            return (255, 255, 255)
+        return LAYERS[0]
+    layer = int(depth // 12)
+    if layer >= len(LAYERS) or depth % 12 >= 8:
+        return None
+    return (SHADOWS if x > 0 else LAYERS)[layer]
 
+
+def render(n):
+    """Supersample each size separately, thickening the H for small icons."""
+    scale = 64 / n
+    weight = max(1.5, scale * 0.6)
+    samples = 8 if n <= 48 else 4
+    offsets = [(i + 0.5) / samples for i in range(samples)]
     rows = []
-    half = side / 2.0
     for y in range(n):
         row = bytearray()
         for x in range(n):
-            p = (x + 0.5, y + 0.5)
-            qx = abs(p[0] - n / 2.0) - (half - radius)
-            qy = abs(p[1] - n / 2.0) - (half - radius)
-            tile = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - radius
-            alpha = max(0.0, min(1.0, 0.5 - tile))
-            line = min(segment_distance(p, a, b) for a, b in segments) - width / 2.0
-            white = max(0.0, min(1.0, 0.5 - line))
-            t = p[1] / n
-            bg = [TOP[i] + (BOTTOM[i] - TOP[i]) * t for i in range(3)]
-            rgb = [round(c + (255 - c) * white) for c in bg]
-            row += bytes(rgb + [round(alpha * 255)])
+            r = g = b = count = 0
+            for dy in offsets:
+                for dx in offsets:
+                    color = sample((x + dx) * scale - 32, (y + dy) * scale - 1, weight)
+                    if color is not None:
+                        r += color[0]
+                        g += color[1]
+                        b += color[2]
+                        count += 1
+            if count:
+                row.extend((round(r / count), round(g / count), round(b / count), round(255 * count / samples**2)))
+            else:
+                row.extend((0, 0, 0, 0))
         rows.append(bytes(row))
     return rows
 

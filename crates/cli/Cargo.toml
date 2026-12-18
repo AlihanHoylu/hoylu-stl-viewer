@@ -19,6 +19,7 @@ nesting.workspace = true
 png.workspace = true
 raster.workspace = true
 serde_json.workspace = true
+support.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-core.workspace = true

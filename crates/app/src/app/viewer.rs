@@ -1,17 +1,17 @@
-//! "Görüntüle ve onar": open one model, see its defects, repair and save it.
-//! Opening another file replaces it.
+//! "Model hazırlama": open one model, see its defects, repair it, support it
+//! for printing and save it. Opening another file replaces it.
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, Stroke, vec2};
+use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText};
 use glam::{Mat4, Vec3};
-use mesh_core::{Report, analyze, stl};
+use mesh_core::{analyze, stl};
 use mesh_repair::Outcome;
 
 use super::viewport::{self, Empty, Scene};
 use super::{
-    FLIPPED_EDGE, HoyluApp, Model, NON_MANIFOLD_EDGE, OPEN_EDGE, Screen, color32, file_name, group, side_panel,
-    status_bar, top_bar,
+    FLIPPED_EDGE, HoyluApp, Model, NON_MANIFOLD_EDGE, OPEN_EDGE, Screen, color32, file_name, group, preferences,
+    side_panel, top_bar,
 };
 use crate::scene::{Draw, DrawKind, ModelId, SceneResources};
 use crate::theme::{self, Button, Icon};
@@ -30,39 +30,43 @@ enum Action {
 impl HoyluApp {
     pub(super) fn viewer_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut open = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
-        let mut clear = false;
+        let mut open = self.preferences.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
         let has_model = !self.viewer.models.is_empty();
-        let home = top_bar(ui, "viewer-top", "Görüntüle ve onar", |ui| {
-            let (label, hint) = if has_model {
-                ("Başka STL aç", "Açık modelin yerine başka bir STL açar (Ctrl+O)")
-            } else {
-                ("STL aç", "STL dosyası aç (Ctrl+O)")
-            };
-            open |= ui.add(Button::new(label).icon(Icon::Open)).on_hover_text(hint).clicked();
+        let fit = self.viewer_fit();
+        let home = top_bar(ui, "viewer-top", "Model hazırlama", |ui| {
+            let hint = if has_model { "Açık modelin yerine başka bir STL aç" } else { "STL dosyası aç" };
+            open |= ui.add(Button::new("STL aç").icon(Icon::Open)).on_hover_text(hint).clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                clear = has_model
-                    && ui.add(Button::danger("Kapat").icon(Icon::Close)).on_hover_text("Modeli kapat").clicked();
+                if ui.add(Button::ghost("Ayarlar").icon(Icon::Settings)).clicked() {
+                    self.preferences = Some(preferences::Page::View);
+                }
+                if has_model {
+                    let hint = if self.hide_model_panel { "Model panelini göster" } else { "Model panelini gizle" };
+                    let toggle = Button::ghost("").icon(Icon::Panel).selected(self.hide_model_panel);
+                    if ui.add(toggle).on_hover_text(hint).clicked() {
+                        self.hide_model_panel = !self.hide_model_panel;
+                    }
+                    super::vertical_line(ui);
+                    viewport::fit_button(ui, &mut self.viewer.camera, fit);
+                }
             });
         });
-        let status = match self.viewer.models.first() {
-            Some(m) => format!("{} · {} üçgen", m.name, group(m.report.triangles)),
-            None => "Model açık değil".into(),
-        };
-        status_bar(ui, "viewer-status", &status);
-
         let mut actions = Vec::new();
-        side_panel(ui, "viewer-panel", |ui| self.viewer_panel(ui, &mut actions, &mut open));
+        if !self.viewer.loading.is_empty() || !self.errors.is_empty() {
+            self.hide_model_panel = false;
+        }
+        if !self.hide_model_panel && (!self.viewer.is_empty() || !self.errors.is_empty()) {
+            side_panel(ui, "viewer-model", |ui| self.viewer_panel(ui, &mut actions));
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let scene = self.viewer_scene();
             let empty = self.viewer.is_empty().then_some(Empty {
                 title: "STL dosyasını buraya sürükleyin",
-                hint: "Hoylu açık kenarları ve delikleri işaretler, tek tıkla onarır",
+                hint: "HoyluPP açık kenarları ve delikleri işaretler, tek tıkla onarır ve baskı için destekler",
                 button: "STL aç",
             });
-            let shown = viewport::show(ui, "viewer-view", &mut self.viewer.camera, scene, empty);
+            let shown = viewport::show(ui, "viewer-view", &mut self.viewer.camera, scene, empty, &self.settings);
             open |= shown.open;
-            self.legend(ui, shown.rect);
         });
 
         for action in actions {
@@ -74,9 +78,6 @@ impl HoyluApp {
                 Action::Remove(id) => self.remove(Screen::Viewer, id),
             }
         }
-        if clear {
-            self.remove_all(Screen::Viewer);
-        }
         if open {
             self.pick_files(Screen::Viewer, &ctx);
         }
@@ -86,6 +87,9 @@ impl HoyluApp {
     }
 
     pub(super) fn viewer_fit(&self) -> mesh_core::Aabb {
+        if let Some(supported) = self.supported_bounds() {
+            return supported;
+        }
         let models = self.viewer.bounds();
         if models.is_empty() { self.plate_bounds() } else { models }
     }
@@ -95,89 +99,43 @@ impl HoyluApp {
         if self.settings.show_plate {
             draws.push(Draw { kind: DrawKind::Plate, transform: Mat4::IDENTITY, color: [1.0; 4] });
         }
+        // With supports shown, the model stands where it will print, on them.
+        let supports = self.shown_supports();
+        let place = supports.map_or(Mat4::IDENTITY, |s| s.transform);
         for m in self.viewer.models.iter().filter(|m| m.visible) {
-            draws.push(Draw { kind: DrawKind::Mesh(m.id), transform: Mat4::IDENTITY, color: m.color });
+            draws.push(Draw { kind: DrawKind::Mesh(m.id), transform: place, color: m.color });
             if self.settings.show_defects {
-                draws.push(Draw { kind: DrawKind::Defects(m.id), transform: Mat4::IDENTITY, color: m.color });
+                draws.push(Draw { kind: DrawKind::Defects(m.id), transform: place, color: m.color });
             }
         }
-        Scene { draws, bounds: self.viewer.bounds().union(self.plate_bounds()), fit: self.viewer_fit() }
-    }
-
-    fn viewer_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>, open: &mut bool) {
-        self.errors_ui(ui);
-        theme::section(ui, "Model");
-        for path in &self.viewer.loading {
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(18.0).color(theme::ACCENT));
-                    ui.label(RichText::new(file_name(path)).strong());
-                    ui.label(RichText::new("yükleniyor…").color(theme::TEXT_DIM));
-                });
+        if let Some(s) = supports {
+            draws.push(Draw {
+                kind: DrawKind::Mesh(s.mesh_id),
+                transform: Mat4::IDENTITY,
+                color: super::support_panel::SUPPORT_COLOR,
             });
         }
-        if self.viewer.is_empty() {
-            theme::card().show(ui, |ui| {
+        let models = self.supported_bounds().unwrap_or_else(|| self.viewer.bounds());
+        Scene { draws, bounds: models.union(self.plate_bounds()), fit: self.viewer_fit() }
+    }
+
+    fn viewer_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let colors = theme::colors(ui);
+        self.errors_ui(ui);
+        for path in &self.viewer.loading {
+            theme::card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Model açık değil.").color(theme::TEXT_DIM));
-                *open |= ui.add(Button::primary("STL aç").icon(Icon::Open).wide()).clicked();
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(18.0).color(colors.accent));
+                    ui.label(RichText::new(file_name(path)).strong());
+                    ui.label(RichText::new("yükleniyor…").color(colors.text_dim));
+                });
             });
         }
         for model in &mut self.viewer.models {
-            model_card(ui, model, actions);
+            model_card(ui, model, actions, &mut self.settings.show_defects);
         }
-
-        ui.add_space(6.0);
-        theme::section(ui, "Görünüm");
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            theme::switch(ui, &mut self.settings.show_defects, "Hatalı kenarları göster");
-            theme::switch(ui, &mut self.settings.show_plate, "Tablayı göster");
-        });
-    }
-
-    /// What the edge colours mean, bottom right of the view.
-    fn legend(&self, ui: &egui::Ui, rect: egui::Rect) {
-        if !self.settings.show_defects {
-            return;
-        }
-        let visible = || self.viewer.models.iter().filter(|m| m.visible);
-        let count = |f: fn(&Report) -> usize| visible().map(|m| f(&m.report)).sum::<usize>();
-        let open = count(|r| r.open_edges.len());
-        let non_manifold = count(|r| r.non_manifold_edges.len());
-        let flipped = count(|r| r.flipped_edges.len());
-        if open + non_manifold + flipped == 0 {
-            return;
-        }
-        let rows = [
-            (open, OPEN_EDGE, "Açık kenar (delik)"),
-            (non_manifold, NON_MANIFOLD_EDGE, "Üç veya daha fazla yüzün paylaştığı kenar"),
-            (flipped, FLIPPED_EDGE, "Yönü ters komşu kenar"),
-        ];
-        egui::Area::new(egui::Id::unique("viewer-legend"))
-            .order(egui::Order::Middle)
-            .interactable(false)
-            .pivot(Align2::RIGHT_BOTTOM)
-            .fixed_pos(rect.right_bottom() - vec2(14.0, 14.0))
-            .show(ui.ctx(), |ui| {
-                theme::overlay().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for (n, color, text) in rows.into_iter().filter(|(n, ..)| *n > 0) {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(18.0, 16.0), egui::Sense::hover());
-                            ui.painter().hline(r.x_range(), r.center().y, Stroke::new(3.0, color32(color)));
-                            ui.label(RichText::new(format!("{text}: {}", group(n))).small());
-                        });
-                    }
-                    ui.label(
-                        RichText::new("Kırmızı yüzey: modelin içi görünüyor (delik ya da ters yüz).")
-                            .small()
-                            .color(theme::TEXT_DIM),
-                    );
-                });
-            });
+        self.support_ui(ui);
     }
 
     fn start_repair(&mut self, id: ModelId, ctx: &egui::Context) {
@@ -250,23 +208,24 @@ impl HoyluApp {
     }
 }
 
-fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
-    theme::card().show(ui, |ui| {
+fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>, show_defects: &mut bool) {
+    let colors = theme::colors(ui);
+    let r = &model.report;
+    theme::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 10.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let icon = if model.visible { Icon::Eye } else { Icon::EyeOff };
-            let hint = if model.visible { "Gizle" } else { "Göster" };
+            let hint = if model.visible { "Modeli gizle" } else { "Modeli göster" };
             if ui.add(Button::ghost("").icon(icon).small()).on_hover_text(hint).clicked() {
                 model.visible = !model.visible;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(Button::danger("").icon(Icon::Close).small()).on_hover_text("Kaldır").clicked() {
+                if ui.add(Button::danger("").icon(Icon::Close).small()).on_hover_text("Modeli kapat").clicked() {
                     actions.push(Action::Remove(model.id));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let name = RichText::new(&model.name).font(theme::bold(15.5));
+                    let name = RichText::new(&model.name).font(theme::bold(16.0));
                     ui.add(egui::Label::new(name).truncate()).on_hover_text(format!(
                         "{}\nYükleme: {} ms",
                         model.path.display(),
@@ -275,40 +234,40 @@ fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
                 });
             });
         });
+        ui.separator();
+        let size = r.bounds.size();
+        ui.label(RichText::new(format!("{:.2} × {:.2} × {:.2} mm", size.x, size.y, size.z)).font(theme::bold(15.0)))
+            .on_hover_text("Genişlik × derinlik × yükseklik");
+        ui.label(
+            RichText::new(format!("{} üçgen   ·   {} kabuk", group(r.triangles), group(r.shells.len())))
+                .color(colors.text_dim),
+        )
+        .on_hover_text("Model, destekler ve taban ayrı kabuklar oluşturabilir. Kabuk sayısı hata sayısı değildir.");
+    });
 
-        let r = &model.report;
+    ui.add_space(4.0);
+    theme::section(ui, "Baskı kontrolü");
+    theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         let outcome = model.repaired.as_ref().map(|s| s.outcome(r));
         let (color, status) = match outcome {
-            Some(Outcome::Unresolved) => (theme::DANGER, "Otomatik onarım yapılamadı"),
-            Some(Outcome::Partial) => (theme::WARNING, "Kısmen onarıldı"),
-            Some(Outcome::Repaired) => (theme::SUCCESS, "Onarıldı, baskıya hazır"),
-            Some(Outcome::AlreadyReady) => (theme::SUCCESS, "Onarım gerekmiyor"),
-            None if r.is_print_ready() => (theme::SUCCESS, "Baskıya hazır"),
-            None => (theme::DANGER, "Onarım gerekli"),
+            Some(Outcome::Unresolved) => (colors.danger, "Otomatik onarım yapılamadı"),
+            Some(Outcome::Partial) => (colors.warning, "Kısmen onarıldı"),
+            Some(Outcome::Repaired) => (colors.success, "Onarıldı, baskıya hazır"),
+            Some(Outcome::AlreadyReady) => (colors.success, "Onarım gerekmiyor"),
+            None if r.is_print_ready() => (colors.success, "Baskıya hazır"),
+            None => (colors.danger, "Onarım gerekli"),
         };
         theme::pill(ui, color, status);
 
-        let size = r.bounds.size();
-        egui::Grid::new(("stats", model.id)).num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
-            let key = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).color(theme::TEXT_DIM));
-            key(ui, "Ölçü");
-            ui.label(format!("{:.2} × {:.2} × {:.2} mm", size.x, size.y, size.z));
-            ui.end_row();
-            key(ui, "Üçgen").on_hover_text("Modelin yüzeyini oluşturan üçgenlerin toplam sayısı.");
-            ui.label(group(r.triangles));
-            ui.end_row();
-            key(ui, "Kabuk").on_hover_text(
-                "Model, destekler ve taban ayrı kabuklar oluşturabilir. Bu sayı hata sayısını göstermez.",
-            );
-            ui.label(group(r.shells.len()));
-            ui.end_row();
-        });
-
         issues_ui(ui, model);
+        if !r.open_edges.is_empty() || !r.non_manifold_edges.is_empty() || !r.flipped_edges.is_empty() {
+            theme::switch(ui, show_defects, "Hatalı kenarları göster");
+        }
 
         if model.repairing {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(18.0).color(theme::ACCENT));
+                ui.add(egui::Spinner::new().size(18.0).color(colors.accent));
                 ui.label("Onarılıyor…");
             });
         } else if matches!(outcome, None | Some(Outcome::Partial)) && !r.is_print_ready() {
@@ -318,44 +277,63 @@ fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
                 actions.push(Action::Repair(model.id));
             }
         }
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            let save = Button::new("Kaydet…").icon(Icon::Save).width(w);
-            if ui.add_enabled(!model.repairing, save).on_hover_text("STL olarak kaydet").clicked() {
-                actions.push(Action::Save(model.id));
-            }
-            let send = Button::new("Tablaya gönder").icon(Icon::Plates).width(w);
-            let hint = "Modeli bu hâliyle Tabla dizimi ekranına ekler";
-            if ui.add_enabled(!model.repairing, send).on_hover_text(hint).clicked() {
-                actions.push(Action::SendToPlate(model.id));
-            }
-        });
-
         if let Some(s) = &model.repaired {
             repair_summary_ui(ui, model.id, s);
         }
         holes_ui(ui, model, actions);
     });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        let save = Button::new("Kaydet…").icon(Icon::Save).width(w);
+        if ui.add_enabled(!model.repairing, save).on_hover_text("STL olarak kaydet").clicked() {
+            actions.push(Action::Save(model.id));
+        }
+        let send = Button::new("Tablaya gönder").icon(Icon::Plates).width(w);
+        let hint = "Modeli bu hâliyle Tabla dizimi ekranına ekler";
+        if ui.add_enabled(!model.repairing, send).on_hover_text(hint).clicked() {
+            actions.push(Action::SendToPlate(model.id));
+        }
+    });
 }
 
 fn issues_ui(ui: &mut egui::Ui, model: &Model) {
+    let colors = theme::colors(ui);
     let r = &model.report;
-    let warn = theme::WARNING;
     let rows = [
-        (r.open_edges.len(), color32(OPEN_EDGE), format!("Açık kenar ({} delik)", group(r.holes.len()))),
-        (r.non_manifold_edges.len(), color32(NON_MANIFOLD_EDGE), "Üç veya daha fazla yüzün paylaştığı kenar".into()),
-        (r.flipped_edges.len(), color32(FLIPPED_EDGE), "Yönü ters komşu kenar".into()),
-        (r.inverted_shells(), color32(OPEN_EDGE), "Ters dönmüş kabuk".into()),
-        (r.degenerate_triangles.len(), warn, "Sıfır alanlı üçgen (uyarı)".into()),
-        (r.duplicate_triangles.len(), warn, "Çift üçgen (uyarı)".into()),
+        (r.open_edges.len(), color32(OPEN_EDGE), "Açık kenar", "Bir yüzün sınırında açık kalan kenarlar."),
+        (
+            r.non_manifold_edges.len(),
+            color32(NON_MANIFOLD_EDGE),
+            "Çoklu kenar",
+            "Üç veya daha fazla yüzün paylaştığı kenarlar.",
+        ),
+        (
+            r.flipped_edges.len(),
+            color32(FLIPPED_EDGE),
+            "Ters yönlü kenar",
+            "Komşu yüzlerin aynı yönde kullandığı kenarlar.",
+        ),
+        (r.inverted_shells(), color32(OPEN_EDGE), "Ters kabuk", "Yüzleri içe bakan kabuklar."),
+        (r.degenerate_triangles.len(), colors.warning, "Sıfır alanlı üçgen", "Uyarı · Alanı olmayan üçgenler."),
+        (r.duplicate_triangles.len(), colors.warning, "Çift üçgen", "Uyarı · Aynı konumda tekrarlanan üçgenler."),
     ];
     if rows.iter().all(|(n, ..)| *n == 0) {
         return;
     }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (n, color, text) in rows.into_iter().filter(|(n, ..)| *n > 0) {
-            theme::dot_label(ui, color, format!("{text}: {}", group(n)));
+        ui.spacing_mut().interact_size.y = 24.0;
+        for (n, color, text, hint) in rows.into_iter().filter(|(n, ..)| *n > 0) {
+            ui.horizontal(|ui| {
+                theme::dot_label(ui, color, text);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(group(n)).font(theme::bold(14.0)));
+                });
+            })
+            .response
+            .on_hover_text(hint);
         }
     });
     if !r.non_manifold_edges.is_empty() && model.repaired.is_some() {
@@ -364,12 +342,13 @@ fn issues_ui(ui: &mut egui::Ui, model: &Model) {
                 "Turuncu kenarları modelleme programında kontrol edin. Bu kenarlar delik olmasa da sorun oluşturabilir.",
             )
             .small()
-            .color(theme::TEXT_DIM),
+            .color(colors.text_dim),
         );
     }
 }
 
 fn repair_summary_ui(ui: &mut egui::Ui, id: ModelId, s: &mesh_repair::Summary) {
+    let colors = theme::colors(ui);
     if !s.changed() && s.holes_left == 0 {
         return;
     }
@@ -387,7 +366,7 @@ fn repair_summary_ui(ui: &mut egui::Ui, id: ModelId, s: &mesh_repair::Summary) {
     egui::CollapsingHeader::new("Son onarımda yapılanlar").id_salt(("repair", id)).show(ui, |ui| {
         egui::Grid::new(("repair-grid", id)).num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
             for (label, n) in lines.into_iter().filter(|(_, n)| *n > 0) {
-                ui.label(RichText::new(label).color(theme::TEXT_DIM));
+                ui.label(RichText::new(label).color(colors.text_dim));
                 ui.label(group(n));
                 ui.end_row();
             }
@@ -396,6 +375,7 @@ fn repair_summary_ui(ui: &mut egui::Ui, id: ModelId, s: &mesh_repair::Summary) {
 }
 
 fn holes_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    let colors = theme::colors(ui);
     let holes = &model.report.holes;
     if holes.is_empty() {
         return;
@@ -417,14 +397,14 @@ fn holes_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             hole.vertices.len(),
                             hole.perimeter
                         ))
-                        .color(theme::TEXT_DIM),
+                        .color(colors.text_dim),
                     );
                 });
             }
             if holes.len() > MAX_LISTED_HOLES {
                 ui.label(
                     RichText::new(format!("… ve {} delik daha", group(holes.len() - MAX_LISTED_HOLES)))
-                        .color(theme::TEXT_DIM),
+                        .color(colors.text_dim),
                 );
             }
         },

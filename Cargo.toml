@@ -10,9 +10,12 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 mesh-core = { path = "crates/mesh-core" }
+mesh-query = { path = "crates/mesh-query" }
 mesh-repair = { path = "crates/mesh-repair" }
 nesting = { path = "crates/nesting" }
 raster = { path = "crates/raster" }
+slicing = { path = "crates/slicing" }
+support = { path = "crates/support" }
 
 anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }

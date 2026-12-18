@@ -33,7 +33,8 @@ fn main() -> eframe::Result {
     };
     let screenshot = std::env::var_os("HOYLU_SCREENSHOT").map(PathBuf::from);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Hoylu")
+        // Preserve settings and recent files from earlier versions.
+        .with_app_id("Hoylu")
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([960.0, 620.0])
         .with_drag_and_drop(true);
@@ -47,7 +48,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Hoylu",
+        env!("PRODUCT_NAME"),
         options,
         Box::new(move |cc| Ok(Box::new(app::HoyluApp::new(cc, files, screen, screenshot)?))),
     )

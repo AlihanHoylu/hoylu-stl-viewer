@@ -12,13 +12,14 @@ Unicode true
 !define APP "hoylu-app.exe"
 !define CLI "hoylu.exe"
 !define DLL "hoylu_thumbnailer.dll"
-!define VERB_NAME "Hoylu ile tablaya diz"
+!define PRODUCT "HoyluPP"
+!define VERB_NAME "${PRODUCT} ile tablaya diz"
 !define FOLDER_VERB "Software\Classes\Directory\shell\HoyluArrange"
 !define BACKGROUND_VERB "Software\Classes\Directory\Background\shell\HoyluArrange"
 !define PUBLISHER "Hoylu"
 !define URL "https://github.com/AlihanHoylu/hoylu-stl-viewer"
 
-Name "Hoylu ${VERSION}"
+Name "${PRODUCT} ${VERSION}"
 OutFile "..\dist\hoylu-setup-${VERSION}.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Hoylu"
@@ -32,9 +33,9 @@ LoadLanguageFile "${NSISDIR}\Contrib\Language files\English.nlf"
 ; Shown in the file's properties and by Windows security prompts.
 VIProductVersion "${VERSION}.0"
 VIFileVersion "${VERSION}.0"
-VIAddVersionKey /LANG=${LANG_TURKISH} "ProductName" "Hoylu"
+VIAddVersionKey /LANG=${LANG_TURKISH} "ProductName" "${PRODUCT}"
 VIAddVersionKey /LANG=${LANG_TURKISH} "CompanyName" "${PUBLISHER}"
-VIAddVersionKey /LANG=${LANG_TURKISH} "FileDescription" "Hoylu kurulumu"
+VIAddVersionKey /LANG=${LANG_TURKISH} "FileDescription" "${PRODUCT} kurulumu"
 VIAddVersionKey /LANG=${LANG_TURKISH} "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=${LANG_TURKISH} "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=${LANG_TURKISH} "LegalCopyright" "GPL-3.0-or-later, github.com/AlihanHoylu/hoylu-stl-viewer"
@@ -84,10 +85,14 @@ Section
   Pop $0
 
   ; "Open with" for .stl files.
-  WriteRegStr HKCU "Software\Classes\Applications\${APP}" "FriendlyAppName" "Hoylu"
+  WriteRegStr HKCU "Software\Classes\Applications\${APP}" "FriendlyAppName" "${PRODUCT}"
   WriteRegStr HKCU "Software\Classes\Applications\${APP}\SupportedTypes" ".stl" ""
   WriteRegStr HKCU "Software\Classes\Applications\${APP}\shell\open\command" "" '"$INSTDIR\${APP}" "%1"'
   WriteRegStr HKCU "Software\Classes\.stl\OpenWithList\${APP}" "" ""
+
+  ; Replace the old shortcuts on upgrade, keeping the install path and file associations.
+  Delete "$SMPROGRAMS\Hoylu.lnk"
+  Delete "$SENDTO\Hoylu ile tablaya diz.lnk"
 
   ; Plate layout from Explorer: "Send to" passes every selected file to one
   ; window; the folder verbs lay out all STL files in a folder.
@@ -99,9 +104,9 @@ Section
   WriteRegStr HKCU "${BACKGROUND_VERB}" "Icon" "$INSTDIR\${APP}"
   WriteRegStr HKCU "${BACKGROUND_VERB}\command" "" '"$INSTDIR\${APP}" --arrange "%V"'
 
-  CreateShortcut "$SMPROGRAMS\Hoylu.lnk" "$INSTDIR\${APP}"
+  CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${APP}"
 
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Hoylu"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${URL}"
@@ -123,7 +128,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "${FOLDER_VERB}"
   DeleteRegKey HKCU "${BACKGROUND_VERB}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
-  Delete "$SMPROGRAMS\Hoylu.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT}.lnk"
   Delete "$SENDTO\${VERB_NAME}.lnk"
 
   Delete "$INSTDIR\${APP}"

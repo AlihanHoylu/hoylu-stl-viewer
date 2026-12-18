@@ -1,0 +1,11 @@
+[package]
+name = "slicing"
+description = "Layer analysis at printer resolution: pixel masks, connected regions, distance transforms"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-core.workspace = true
+rayon.workspace = true

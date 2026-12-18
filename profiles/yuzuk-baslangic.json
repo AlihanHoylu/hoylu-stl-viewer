@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "name": "yuzuk-baslangic",
+  "provenance": {
+    "source": "Başlangıç değerleri: PrusaSlicer 2.9 SLA varsayılanları (uç, gömülme, etki eğrisi, yükseltme, güvenlik mesafesi), UVtools adacık eşikleri, baş için 0,1 mm boşluk (ince dokulu yüzüklerde 0,5 mm başı komşu boncuklara çarptırdığı için), Formlabs 2017 kuyumculuk raporu (25 µm katman, 0,5 mm en ince duvar). Operatör geri bildirimi (2026-12-18): raft yok, ayaklar doğrudan tablaya; 0,3 mm içinde desteklenen gövdeye kaynayan 0,15 mm²'den küçük adacıklara ayrı destek konmaz. Yazıcı ve reçine bilgisi henüz yok.",
+    "calibrated": false,
+    "notes": "Test baskısı yapılmadan üretimde kullanılmamalı. Yüzük yüzey kuralları (iç yüze ceza, başa küçük uç) operatörlerle netleşene kadar tahmindir."
+  },
+  "printer": {
+    "pixel_um": [25, 25],
+    "layer_um": 25,
+    "plate_mm": [200, 125, 200]
+  },
+  "resin": {
+    "self_support_mm": 1.5,
+    "contact_area_ratio": null
+  },
+  "analysis": {
+    "supersample": 1,
+    "connectivity": "four",
+    "island_min_pixels": 10,
+    "island_overlap_ratio": 0.25,
+    "min_region_pixels": 4,
+    "critical_angle_deg": 45,
+    "local_minimum_radius_mm": 0.5,
+    "absorb_island_area_mm2": 0.15,
+    "absorb_island_layers": 12
+  },
+  "supports": {
+    "tip_diameter": 0.4,
+    "penetration": 0.2,
+    "neck": { "diameter": 0.35, "length": 0.3 },
+    "head": { "diameter": 0.8, "length": 1.0 },
+    "shaft_diameter": 1.0,
+    "max_tilt_deg": 30,
+    "base": { "diameter": 2.0, "height": 0.5 },
+    "raft": null,
+    "elevation": 5.0,
+    "segments": 12,
+    "safety_distance": 0.5,
+    "head_safety_distance": 0.1,
+    "allow_model_anchor": false
+  },
+  "placement": {
+    "influence_curve": [[0.0, 3.2], [4.0, 4.0], [15.0, 5.0], [40.0, 6.0]],
+    "overhang_sample_mm": 2.0,
+    "weights": { "volume": 1, "count": 2, "surface": 4, "removal": 2, "symmetry": 1, "footprint": 1 }
+  },
+  "surfaces": {
+    "ring_inner": { "allowed": true, "penalty": 3.0 },
+    "ring_outer": { "allowed": true, "penalty": 0.5 },
+    "ring_side": { "allowed": true, "penalty": 1.0 },
+    "ring_head": { "allowed": true, "penalty": 6.0, "tip_diameter": 0.3 },
+    "generic": { "allowed": true, "penalty": 1.0 },
+    "thin": { "below_mm": 0.5, "allowed": false },
+    "ring_head_margin_mm": 1.0
+  }
+}

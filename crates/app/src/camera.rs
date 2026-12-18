@@ -24,18 +24,6 @@ pub enum View {
 impl View {
     pub const ALL: [View; 7] = [View::Iso, View::Top, View::Front, View::Right, View::Left, View::Back, View::Bottom];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            View::Iso => "3B",
-            View::Top => "Üst",
-            View::Front => "Ön",
-            View::Right => "Sağ",
-            View::Left => "Sol",
-            View::Back => "Arka",
-            View::Bottom => "Alt",
-        }
-    }
-
     pub fn description(self) -> &'static str {
         match self {
             View::Iso => "Eğik açıdan bak",
@@ -229,7 +217,8 @@ impl OrbitCamera {
     }
 
     /// The standard view the camera shows or is moving to, if any.
-    pub fn current_view(&self) -> Option<View> {
+    #[cfg(test)]
+    fn current_view(&self) -> Option<View> {
         let p = self.current();
         View::ALL.into_iter().find(|v| {
             let (yaw, pitch) = v.angles();

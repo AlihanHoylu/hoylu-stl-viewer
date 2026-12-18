@@ -18,7 +18,7 @@ pub fn run() -> Result<()> {
     let tag = release["tag_name"].as_str().context("Sürüm bilgisi okunamadı")?;
     let latest = tag.trim_start_matches('v');
     if version(latest) <= version(current) {
-        println!("Hoylu güncel (v{current}).");
+        println!("{} güncel (v{current}).", env!("PRODUCT_NAME"));
         return Ok(());
     }
     println!("Yeni sürüm {tag} (kurulu: v{current}).");

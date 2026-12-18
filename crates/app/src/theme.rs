@@ -12,23 +12,81 @@ use eframe::egui::{
     Response, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, Widget, WidgetInfo, pos2, vec2,
 };
 
-pub const BG: Color32 = Color32::from_rgb(18, 20, 25);
-pub const PANEL: Color32 = Color32::from_rgb(25, 28, 34);
-pub const SURFACE: Color32 = Color32::from_rgb(33, 37, 45);
-pub const SURFACE_HOVER: Color32 = Color32::from_rgb(42, 47, 58);
-pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(52, 58, 71);
-pub const BORDER: Color32 = Color32::from_rgb(45, 50, 61);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(68, 76, 93);
-pub const TEXT: Color32 = Color32::from_rgb(232, 235, 241);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(152, 160, 176);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(108, 115, 131);
-pub const ACCENT: Color32 = Color32::from_rgb(64, 128, 245);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(92, 150, 255);
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(48, 106, 214);
-pub const ACCENT_TEXT: Color32 = Color32::from_rgb(130, 175, 255);
-pub const SUCCESS: Color32 = Color32::from_rgb(72, 194, 128);
-pub const WARNING: Color32 = Color32::from_rgb(234, 182, 82);
-pub const DANGER: Color32 = Color32::from_rgb(242, 102, 112);
+pub struct Palette {
+    pub bg: Color32,
+    pub panel: Color32,
+    pub surface: Color32,
+    pub surface_hover: Color32,
+    pub surface_active: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub text_faint: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_pressed: Color32,
+    pub accent_text: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+    pub teal: Color32,
+    pub switch_off: Color32,
+    pub view_top: Color32,
+    pub view_bottom: Color32,
+}
+
+pub const DARK: Palette = Palette {
+    bg: Color32::from_rgb(18, 20, 25),
+    panel: Color32::from_rgb(25, 28, 34),
+    surface: Color32::from_rgb(33, 37, 45),
+    surface_hover: Color32::from_rgb(42, 47, 58),
+    surface_active: Color32::from_rgb(52, 58, 71),
+    border: Color32::from_rgb(45, 50, 61),
+    border_strong: Color32::from_rgb(68, 76, 93),
+    text: Color32::from_rgb(232, 235, 241),
+    text_dim: Color32::from_rgb(152, 160, 176),
+    text_faint: Color32::from_rgb(141, 151, 169),
+    accent: Color32::from_rgb(47, 105, 223),
+    accent_hover: Color32::from_rgb(55, 111, 224),
+    accent_pressed: Color32::from_rgb(34, 81, 184),
+    accent_text: Color32::from_rgb(130, 175, 255),
+    success: Color32::from_rgb(72, 194, 128),
+    warning: Color32::from_rgb(234, 182, 82),
+    danger: Color32::from_rgb(242, 102, 112),
+    teal: Color32::from_rgb(88, 213, 193),
+    switch_off: Color32::from_rgb(84, 96, 116),
+    view_top: Color32::from_rgb(46, 51, 62),
+    view_bottom: Color32::from_rgb(19, 21, 26),
+};
+
+pub const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(242, 245, 250),
+    panel: Color32::from_rgb(247, 249, 253),
+    surface: Color32::from_rgb(255, 255, 255),
+    surface_hover: Color32::from_rgb(235, 241, 252),
+    surface_active: Color32::from_rgb(222, 233, 252),
+    border: Color32::from_rgb(218, 225, 237),
+    border_strong: Color32::from_rgb(177, 191, 213),
+    text: Color32::from_rgb(25, 37, 59),
+    text_dim: Color32::from_rgb(75, 92, 119),
+    text_faint: Color32::from_rgb(94, 110, 136),
+    accent: Color32::from_rgb(35, 94, 211),
+    accent_hover: Color32::from_rgb(25, 78, 185),
+    accent_pressed: Color32::from_rgb(20, 64, 155),
+    accent_text: Color32::from_rgb(29, 84, 197),
+    success: Color32::from_rgb(10, 112, 71),
+    warning: Color32::from_rgb(145, 83, 5),
+    danger: Color32::from_rgb(182, 39, 58),
+    teal: Color32::from_rgb(6, 114, 109),
+    switch_off: Color32::from_rgb(143, 158, 181),
+    view_top: Color32::from_rgb(244, 247, 252),
+    view_bottom: Color32::from_rgb(208, 218, 234),
+};
+
+pub fn colors(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+}
 
 /// Font family of headings and emphasised text.
 const BOLD: &str = "bold";
@@ -42,10 +100,11 @@ pub fn regular(size: f32) -> FontId {
 }
 
 /// Fonts, spacing and colours for the whole app.
-pub fn install(ctx: &egui::Context) {
+pub fn install(ctx: &egui::Context, preference: egui::ThemePreference) {
     ctx.set_fonts(fonts());
-    ctx.all_styles_mut(style);
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |s| style(s, egui::Visuals::dark(), &DARK));
+    ctx.style_mut_of(egui::Theme::Light, |s| style(s, egui::Visuals::light(), &LIGHT));
+    ctx.set_theme(preference);
 }
 
 /// The system UI font (Segoe UI on Windows), with egui's own font as fallback.
@@ -89,7 +148,7 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn style(style: &mut egui::Style) {
+fn style(style: &mut egui::Style, mut v: egui::Visuals, colors: &Palette) {
     style.text_styles = [
         (TextStyle::Small, regular(12.5)),
         (TextStyle::Body, regular(14.5)),
@@ -112,58 +171,54 @@ fn style(style: &mut egui::Style) {
     s.icon_spacing = 8.0;
     s.tooltip_width = 340.0;
 
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = SURFACE;
-    v.window_stroke = Stroke::new(1.0, BORDER_STRONG);
+    v.panel_fill = colors.panel;
+    v.window_fill = colors.surface;
+    v.window_stroke = Stroke::new(1.0, colors.border_strong);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.extreme_bg_color = BG;
-    v.faint_bg_color = Color32::from_rgb(29, 32, 39);
-    v.hyperlink_color = ACCENT_TEXT;
-    v.warn_fg_color = WARNING;
-    v.error_fg_color = DANGER;
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.6);
-    v.selection.stroke = Stroke::new(1.5, TEXT);
+    v.extreme_bg_color = colors.bg;
+    v.faint_bg_color = colors.panel;
+    v.hyperlink_color = colors.accent_text;
+    v.warn_fg_color = colors.warning;
+    v.error_fg_color = colors.danger;
+    v.selection.bg_fill = colors.accent.gamma_multiply(0.25);
+    v.selection.stroke = Stroke::new(1.5, colors.text);
     let w = &mut v.widgets;
     for (state, fill) in [
-        (&mut w.inactive, SURFACE),
-        (&mut w.hovered, SURFACE_HOVER),
-        (&mut w.active, SURFACE_ACTIVE),
-        (&mut w.open, SURFACE_HOVER),
+        (&mut w.inactive, colors.surface),
+        (&mut w.hovered, colors.surface_hover),
+        (&mut w.active, colors.surface_active),
+        (&mut w.open, colors.surface_hover),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.corner_radius = CornerRadius::same(7);
-        state.bg_stroke = Stroke::new(1.0, BORDER);
+        state.bg_stroke = Stroke::new(1.0, colors.border);
     }
-    w.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    w.hovered.fg_stroke = Stroke::new(1.5, TEXT);
-    w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    w.hovered.bg_stroke = Stroke::new(1.0, colors.border_strong);
+    w.inactive.fg_stroke = Stroke::new(1.0, colors.text);
+    w.hovered.fg_stroke = Stroke::new(1.5, colors.text);
+    w.active.fg_stroke = Stroke::new(1.5, colors.text);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, colors.text);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, colors.border);
     w.noninteractive.corner_radius = CornerRadius::same(7);
     style.visuals = v;
 }
 
 /// A rounded panel that groups related things.
-pub fn card() -> Frame {
-    Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(10).inner_margin(Margin::same(14))
-}
-
-/// Floating frame over the 3D view.
-pub fn overlay() -> Frame {
+pub fn card(ui: &Ui) -> Frame {
+    let colors = colors(ui);
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(25, 28, 34, 235))
-        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .fill(colors.surface)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(10)
-        .inner_margin(Margin::same(4))
+        .inner_margin(Margin::same(14))
 }
 
 /// Small, dim title above a group of controls.
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).font(bold(13.0)).color(TEXT_DIM));
+    let colors = colors(ui);
+    ui.label(egui::RichText::new(text).font(bold(13.0)).color(colors.text_dim));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,13 +238,22 @@ pub struct Button<'a> {
     icon: Option<Icon>,
     kind: Kind,
     selected: bool,
+    left_aligned: bool,
     width: Option<f32>,
     height: f32,
 }
 
 impl<'a> Button<'a> {
     pub fn new(text: &'a str) -> Self {
-        Button { text, icon: None, kind: Kind::Secondary, selected: false, width: None, height: 36.0 }
+        Button {
+            text,
+            icon: None,
+            kind: Kind::Secondary,
+            selected: false,
+            left_aligned: false,
+            width: None,
+            height: 36.0,
+        }
     }
 
     pub fn primary(text: &'a str) -> Self {
@@ -211,6 +275,11 @@ impl<'a> Button<'a> {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub fn left_aligned(mut self) -> Self {
+        self.left_aligned = true;
         self
     }
 
@@ -237,6 +306,7 @@ impl<'a> Button<'a> {
 
 impl Widget for Button<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        let colors = colors(ui);
         let font = TextStyle::Button.resolve(ui.style());
         let galley = ui.painter().layout_no_wrap(self.text.to_owned(), font, Color32::PLACEHOLDER);
         let icon_size = if self.height < 34.0 { 16.0 } else { 18.0 };
@@ -257,45 +327,45 @@ impl Widget for Button<'_> {
             let hovered = response.hovered();
             let pressed = response.is_pointer_button_down_on();
             let (fill, stroke, color) = match (self.kind, self.selected) {
-                (_, true) => (if hovered { ACCENT_HOVER } else { ACCENT }, Stroke::NONE, Color32::WHITE),
+                (_, true) => (if hovered { colors.accent_hover } else { colors.accent }, Stroke::NONE, Color32::WHITE),
                 (Kind::Primary, _) => {
                     let fill = if pressed {
-                        ACCENT_PRESSED
+                        colors.accent_pressed
                     } else if hovered {
-                        ACCENT_HOVER
+                        colors.accent_hover
                     } else {
-                        ACCENT
+                        colors.accent
                     };
                     (fill, Stroke::NONE, Color32::WHITE)
                 }
                 (Kind::Secondary, _) => {
                     let fill = if pressed {
-                        SURFACE_ACTIVE
+                        colors.surface_active
                     } else if hovered {
-                        SURFACE_HOVER
+                        colors.surface_hover
                     } else {
-                        SURFACE
+                        colors.surface
                     };
-                    (fill, Stroke::new(1.0, if hovered { BORDER_STRONG } else { BORDER }), TEXT)
+                    (fill, Stroke::new(1.0, if hovered { colors.border_strong } else { colors.border }), colors.text)
                 }
                 (Kind::Ghost, _) => {
                     let fill = if pressed {
-                        SURFACE_ACTIVE
+                        colors.surface_active
                     } else if hovered {
-                        SURFACE_HOVER
+                        colors.surface_hover
                     } else {
                         Color32::TRANSPARENT
                     };
-                    (fill, Stroke::NONE, if hovered { TEXT } else { TEXT_DIM })
+                    (fill, Stroke::NONE, if hovered { colors.text } else { colors.text_dim })
                 }
                 (Kind::Danger, _) => {
-                    let fill = if hovered { DANGER.gamma_multiply(0.18) } else { Color32::TRANSPARENT };
-                    (fill, Stroke::NONE, if hovered { DANGER } else { TEXT_DIM })
+                    let fill = if hovered { colors.danger.gamma_multiply(0.18) } else { Color32::TRANSPARENT };
+                    (fill, Stroke::NONE, if hovered { colors.danger } else { colors.text_dim })
                 }
             };
             let painter = ui.painter();
             painter.rect(rect, 8, fill, stroke, StrokeKind::Inside);
-            let mut x = rect.center().x - content / 2.0;
+            let mut x = if self.left_aligned { rect.left() + padding } else { rect.center().x - content / 2.0 };
             if let Some(icon) = self.icon {
                 let icon_rect = Rect::from_center_size(pos2(x + icon_w / 2.0, rect.center().y), Vec2::splat(icon_w));
                 paint_icon(painter, icon, icon_rect, color);
@@ -333,7 +403,8 @@ pub fn dot_label(ui: &mut Ui, color: Color32, text: impl Into<egui::WidgetText>)
 
 /// On/off switch with a label on its right.
 pub fn switch(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), regular(14.5), TEXT);
+    let colors = colors(ui);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), regular(14.5), colors.text);
     let track = vec2(36.0, 20.0);
     let size = vec2(track.x + 10.0 + galley.size().x, 28.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
@@ -345,11 +416,11 @@ pub fn switch(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     let t = ui.ctx().animate_bool(response.id, *on);
     let painter = ui.painter();
     let track_rect = Rect::from_min_size(pos2(rect.left(), rect.center().y - track.y / 2.0), track);
-    let off = if response.hovered() { SURFACE_ACTIVE } else { SURFACE_HOVER };
-    painter.rect_filled(track_rect, 10, lerp_color(off, ACCENT, t));
+    let off = colors.switch_off;
+    painter.rect_filled(track_rect, 10, lerp_color(off, colors.accent, t));
     let knob_x = egui::lerp(track_rect.left() + 10.0..=track_rect.right() - 10.0, t);
     painter.circle_filled(pos2(knob_x, track_rect.center().y), 7.0, Color32::WHITE);
-    painter.galley(pos2(track_rect.right() + 10.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    painter.galley(pos2(track_rect.right() + 10.0, rect.center().y - galley.size().y / 2.0), galley, colors.text);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -385,6 +456,9 @@ pub fn stepper(ui: &mut Ui, value: &mut usize, max: usize) -> Response {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Home,
+    Settings,
+    Panel,
+    Keyboard,
     Open,
     Save,
     Plus,
@@ -413,6 +487,24 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         painter.add(Shape::closed_line(points.iter().map(|&(x, y)| p(x, y)).collect(), stroke));
     };
     match icon {
+        Icon::Keyboard => {
+            painter.rect_stroke(Rect::from_min_max(p(0.02, 0.16), p(0.98, 0.84)), 2, stroke, StrokeKind::Inside);
+            for x in [0.23, 0.41, 0.59, 0.77] {
+                painter.circle_filled(p(x, 0.4), s * 0.05, color);
+            }
+            line(&[(0.30, 0.64), (0.70, 0.64)]);
+        }
+        Icon::Panel => {
+            painter.rect_stroke(rect.shrink(s * 0.08), 2, stroke, StrokeKind::Inside);
+            line(&[(0.38, 0.14), (0.38, 0.86)]);
+        }
+        Icon::Settings => {
+            for (x, y) in [(0.34, 0.23), (0.67, 0.5), (0.43, 0.77)] {
+                line(&[(0.08, y), (x - 0.11, y)]);
+                line(&[(x + 0.11, y), (0.92, y)]);
+                painter.circle_stroke(p(x, y), s * 0.1, stroke);
+            }
+        }
         Icon::Home => {
             line(&[(0.08, 0.5), (0.5, 0.12), (0.92, 0.5)]);
             line(&[(0.22, 0.4), (0.22, 0.88), (0.78, 0.88), (0.78, 0.4)]);
@@ -502,8 +594,10 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
 }
 
 /// Icon in a tinted circle, for menu cards and empty states.
-pub fn icon_badge(painter: &Painter, center: Pos2, radius: f32, icon: Icon) {
-    painter.circle_filled(center, radius, ACCENT.gamma_multiply(0.16));
+pub fn icon_badge(ui: &Ui, center: Pos2, radius: f32, icon: Icon) {
+    let colors = colors(ui);
+    let painter = ui.painter();
+    painter.circle_filled(center, radius, colors.accent.gamma_multiply(0.16));
     let size = radius * 1.05;
-    paint_icon(painter, icon, Rect::from_center_size(center, Vec2::splat(size)), ACCENT_TEXT);
+    paint_icon(painter, icon, Rect::from_center_size(center, Vec2::splat(size)), colors.accent_text);
 }

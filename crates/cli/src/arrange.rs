@@ -1,4 +1,4 @@
-//! `hoylu arrange`: plate layout from the command line, one STL per plate.
+//! `hoylu arrange`: plate layout from the command line, written as one STL.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -30,7 +30,7 @@ pub struct Args {
     /// Tek tablayı alabildiği kadar doldur; dosyaların payları alanı böler.
     #[arg(long)]
     fill: bool,
-    /// Tabla STL'lerinin yazılacağı klasör.
+    /// Tabla STL'sinin (tabla.stl) yazılacağı klasör.
     #[arg(long, short, default_value = ".")]
     out: PathBuf,
 }
@@ -64,31 +64,36 @@ pub fn run(args: &Args) -> Result<()> {
     } else {
         nesting::arrange(&parts, &settings)
     };
-    let total: usize = layout.plates.iter().map(|p| p.placements.len()).sum();
-    println!("{total} parça → {} tabla ({} ms)", layout.plates.len(), start.elapsed().as_millis());
+    let placed = layout.counts(0, names.len());
+    let total: usize = placed.iter().sum();
+    println!("{total} parça tablaya yerleşti ({} ms)", start.elapsed().as_millis());
     if args.fill {
-        for (name, n) in names.iter().zip(layout.counts(0, names.len())) {
+        for (name, n) in names.iter().zip(&placed) {
             println!("  {name}: {n} adet");
         }
     }
     for &part in &layout.too_large {
-        println!("  Tablaya sığmıyor: {}", names[part]);
+        eprintln!("Uyarı: {} tablaya sığmıyor.", names[part]);
+    }
+    for (part, &left) in layout.unplaced.iter().enumerate() {
+        if left > 0 && !layout.too_large.contains(&part) {
+            eprintln!(
+                "Uyarı: {}: {} adetten {} tanesi tablaya sığdı, {left} adet dışarıda kaldı.",
+                names[part], counts[part], placed[part]
+            );
+        }
     }
 
+    let Some(plate) = layout.plates.first() else {
+        eprintln!("Tablaya hiçbir parça yerleşmedi; dosya yazılmadı.");
+        return Ok(());
+    };
     std::fs::create_dir_all(&args.out)?;
     let refs: Vec<&Mesh> = meshes.iter().collect();
-    for (k, plate) in layout.plates.iter().enumerate() {
-        let path = args.out.join(format!("tabla-{}.stl", k + 1));
-        let file = File::create(&path).with_context(|| format!("{} yazılamadı", path.display()))?;
-        stl::write_binary(BufWriter::new(file), nesting::plate_triangles(&refs, plate))?;
-        println!(
-            "  Tabla {}: {} parça, en yüksek {:.1} mm → {}",
-            k + 1,
-            plate.placements.len(),
-            plate.height,
-            path.display()
-        );
-    }
+    let path = args.out.join("tabla.stl");
+    let file = File::create(&path).with_context(|| format!("{} yazılamadı", path.display()))?;
+    stl::write_binary(BufWriter::new(file), nesting::plate_triangles(&refs, plate))?;
+    println!("  En yüksek parça {:.1} mm → {}", plate.height, path.display());
     Ok(())
 }
 

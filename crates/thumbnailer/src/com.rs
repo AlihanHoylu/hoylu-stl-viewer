@@ -229,7 +229,7 @@ fn slot_key() -> String {
 fn register() -> windows_core::Result<()> {
     let dll = module_path()?;
     let clsid = clsid_string();
-    set_string(&clsid_key(), None, "Hoylu STL Thumbnail Provider")?;
+    set_string(&clsid_key(), None, concat!(env!("PRODUCT_NAME"), " STL Thumbnail Provider"))?;
     set_string(&format!(r"{}\InprocServer32", clsid_key()), None, &dll)?;
     set_string(&format!(r"{}\InprocServer32", clsid_key()), Some("ThreadingModel"), "Apartment")?;
     set_string(&slot_key(), None, &clsid)?;

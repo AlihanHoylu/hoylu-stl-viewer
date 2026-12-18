@@ -259,6 +259,7 @@ dependencies = [
  "png",
  "rfd",
  "serde",
+ "support",
 ]
 
 [[package]]
@@ -718,6 +719,7 @@ dependencies = [
  "png",
  "raster",
  "serde_json",
+ "support",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -2009,6 +2011,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-query"
+version = "0.3.1"
+dependencies = [
+ "mesh-core",
+]
+
+[[package]]
 name = "mesh-repair"
 version = "0.3.1"
 dependencies = [
@@ -3231,6 +3240,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slicing"
+version = "0.3.1"
+dependencies = [
+ "mesh-core",
+ "rayon",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3352,6 +3369,18 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "support"
+version = "0.3.1"
+dependencies = [
+ "mesh-core",
+ "mesh-query",
+ "rayon",
+ "serde",
+ "serde_json",
+ "slicing",
+]
 
 [[package]]
 name = "syn"

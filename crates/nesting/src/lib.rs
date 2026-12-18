@@ -1,11 +1,12 @@
 //! Automatic plate layout for flat, pre-supported resin parts.
 //!
-//! Parts rotate only around Z. Compare a raster first-fit layout with
-//! interlocking strips along both axes, then fill the gaps each leaves with
-//! parts from later plates, in any allowed rotation. Include every projected
+//! Everything goes on a single plate. Parts rotate only around Z. Compare a
+//! raster first-fit layout with interlocking strips along both axes, then
+//! fill the gaps each leaves, in any allowed rotation. Include every projected
 //! triangle (including supports) and keep the requested gap in the XY plane.
 //!
-//! [`fill`] packs one plate as full as it goes, giving each part a share of
+//! [`arrange`] places set copy counts and reports the copies that do not fit;
+//! [`fill`] packs the plate as full as it goes, giving each part a share of
 //! the occupied area.
 
 mod rows;
@@ -79,9 +80,14 @@ pub struct Plate {
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
+    /// The plate, or none when nothing could be placed.
     pub plates: Vec<Plate>,
     /// Parts that do not fit even on an empty plate.
     pub too_large: Vec<usize>,
+    /// Copies of each part that were asked for but are not on the plate,
+    /// including every copy of a part in `too_large`. All zero after [`fill`],
+    /// which asks for no set count.
+    pub unplaced: Vec<usize>,
     /// Plate area each part takes, gap included, mm²; zero for parts not laid out.
     pub areas: Vec<f32>,
 }
@@ -97,14 +103,17 @@ impl Layout {
     }
 }
 
-/// Lays out `count` copies of every part on as few plates as possible.
+/// Lays out `count` copies of every part on one plate. Copies that do not
+/// fit are left off and counted in [`Layout::unplaced`]; the plate then holds
+/// about the same fraction of every part's count, at least one copy of each
+/// where that fits, and is filled up from the parts furthest below their count.
 pub fn arrange(parts: &[Part], settings: &Settings) -> Layout {
     let meshes: Vec<&Mesh> = parts.iter().map(|p| p.mesh).collect();
     let wanted: Vec<bool> = parts.iter().map(|p| p.count > 0).collect();
     let counts: Vec<usize> = parts.iter().map(|p| p.count).collect();
     let angles = rotation_angles(settings);
     let prepared = Prepared::new(&meshes, &angles, &wanted, settings);
-    let mut layout = prepared.layout(&counts);
+    let mut layout = prepared.single(&counts);
     layout.areas = prepared.areas();
     layout
 }
@@ -118,6 +127,7 @@ pub fn fill(meshes: &[&Mesh], shares: &[f32], settings: &Settings) -> Layout {
     let angles = rotation_angles(settings);
     let prepared = Prepared::new(meshes, &angles, &wanted, settings);
     let mut layout = prepared.fill(shares);
+    layout.unplaced = vec![0; meshes.len()];
     layout.areas = prepared.areas();
     layout
 }
@@ -186,6 +196,21 @@ impl<'a> Prepared<'a> {
     /// Without `raster`, only the strip layouts are tried when they apply,
     /// which is much faster with many rotations.
     fn layout_with(&self, counts: &[usize], raster: bool) -> Layout {
+        self.pick(self.candidates(counts, raster))
+    }
+
+    fn pick(&self, layouts: Vec<Layout>) -> Layout {
+        let mut best = Layout::default();
+        for (i, layout) in layouts.into_iter().enumerate() {
+            if i == 0 || better(&layout, &best, &self.bounds, self.settings.gap) {
+                best = layout;
+            }
+        }
+        best
+    }
+
+    /// Every layout attempt for `counts`, compacted.
+    fn candidates(&self, counts: &[usize], raster: bool) -> Vec<Layout> {
         let mut order: Vec<_> = (0..counts.len()).filter(|&i| counts[i] > 0).collect();
         order.sort_by(|&a, &b| {
             let height = |i: usize| self.bounds[i].size().z;
@@ -209,14 +234,7 @@ impl<'a> Prepared<'a> {
             );
             candidates.extend([horizontal, vertical]);
         }
-        let compacted: Vec<Layout> = candidates.into_par_iter().map(|l| self.compact(l)).collect();
-        let mut best = Layout::default();
-        for (i, candidate) in compacted.into_iter().enumerate() {
-            if i == 0 || better(&candidate, &best, &self.bounds, self.settings.gap) {
-                best = candidate;
-            }
-        }
-        best
+        candidates.into_par_iter().map(|l| self.compact(l)).collect()
     }
 
     /// Places copies one at a time at the lowest free spot over all rotations.
@@ -277,8 +295,8 @@ impl<'a> Prepared<'a> {
     }
 
     /// Moves parts from later plates into gaps on earlier ones, in any allowed
-    /// rotation, and drops plates that end up empty. A part only moves onto a
-    /// plate at least as tall, so no plate takes longer to print.
+    /// rotation, and drops plates that end up empty. Layout attempts overflow
+    /// onto extra plates; this is how their copies get back onto the first.
     fn compact(&self, mut layout: Layout) -> Layout {
         if layout.plates.len() < 2 {
             return layout;
@@ -286,16 +304,20 @@ impl<'a> Prepared<'a> {
         let Some(mut grids) = layout.plates.iter().map(|p| self.grid_of(p)).collect::<Option<Vec<_>>>() else {
             return layout;
         };
+        // A grid only fills up, so once a part finds no spot on it, later
+        // copies of that part need not look again.
+        let mut full = vec![vec![false; self.meshes.len()]; grids.len()];
         for source in (1..layout.plates.len()).rev() {
             let moving = std::mem::take(&mut layout.plates[source].placements);
             let mut kept = Vec::new();
             for p in moving {
-                let height = self.bounds[p.part].size().z;
                 let target = (0..source).find_map(|t| {
-                    if layout.plates[t].height + 1e-4 < height {
+                    if full[t][p.part] {
                         return None;
                     }
-                    best_spot(&grids[t], &self.footprints[p.part], false).map(|s| (t, s))
+                    let spot = best_spot(&grids[t], &self.footprints[p.part], false);
+                    full[t][p.part] = spot.is_none();
+                    spot.map(|s| (t, s))
                 });
                 match target {
                     Some((t, (rotation, gx, gy))) => {
@@ -312,6 +334,49 @@ impl<'a> Prepared<'a> {
         layout
     }
 
+    /// Up to `counts[i]` copies of each part on one plate.
+    fn single(&self, counts: &[usize]) -> Layout {
+        let n = self.meshes.len();
+        let caps: Vec<usize> = (0..n).map(|i| if self.footprints[i].is_empty() { 0 } else { counts[i] }).collect();
+        let too_large: Vec<usize> = (0..n).filter(|&i| counts[i] > 0 && self.footprints[i].is_empty()).collect();
+        // Usually everything fits.
+        let mut best = self.layout(&caps);
+        if !fits(&best, &caps) {
+            // Keep the parts in proportion, rounding up so that each part
+            // keeps a copy for as long as one of each fits.
+            let counts_for = |t: f64| caps.iter().map(|&c| ((t * c as f64).ceil() as usize).min(c)).collect::<Vec<_>>();
+            let mut found = self.largest_fit(1.0, counts_for);
+            // Then the part furthest below its count takes as many more
+            // copies as still fit, then the next one.
+            let per_copy: Vec<f64> = caps.iter().map(|&c| 1.0 / c.max(1) as f64).collect();
+            let mut open: Vec<usize> = (0..n).filter(|&i| found[i] < caps[i]).collect();
+            while !open.is_empty() {
+                let behind = |i: usize| found[i] as f64 * per_copy[i];
+                let (k, _) = open.iter().enumerate().min_by(|a, b| behind(*a.1).total_cmp(&behind(*b.1))).unwrap();
+                let part = open.remove(k);
+                // `lo` copies fit, `hi` do not.
+                let (mut lo, mut hi) = (found[part], caps[part] + 1);
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2;
+                    let mut trial = found.clone();
+                    trial[part] = mid;
+                    if fits(&self.layout_with(&trial, false), &trial) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                found[part] = lo;
+            }
+            let parts: Vec<usize> = (0..n).filter(|&i| caps[i] > 0).collect();
+            best = self.finish(&found, |l| self.top_up(l, &parts, &per_copy, &caps));
+        }
+        let placed = best.counts(0, n);
+        best.unplaced = (0..n).map(|i| counts[i].saturating_sub(placed[i])).collect();
+        best.too_large = too_large;
+        best
+    }
+
     fn fill(&self, shares: &[f32]) -> Layout {
         let n = self.meshes.len();
         let parts: Vec<usize> = (0..n).filter(|&i| shares[i] > 0.0 && !self.footprints[i].is_empty()).collect();
@@ -324,43 +389,67 @@ impl<'a> Prepared<'a> {
             }
             counts
         };
+        // A part's area over its share: the lowest is furthest behind.
+        let per_copy: Vec<f64> =
+            (0..n).map(|i| if shares[i] > 0.0 { self.unit(i) as f64 / f64::from(shares[i]) } else { 0.0 }).collect();
+        let caps = vec![usize::MAX; n];
         // The largest total area, split by the shares, that still fits on one plate.
-        let mut best = Layout::default();
-        let mut best_counts = vec![0; n];
-        let (mut lo, mut hi) = (0.0, (self.grid_w * self.grid_h) as f64);
-        for _ in 0..24 {
-            let mid = (lo + hi) * 0.5;
-            let counts = counts_for(mid);
-            if counts == best_counts {
-                lo = mid;
-                continue;
-            }
-            let fits = |layout: &Layout| {
-                let placed: usize = layout.plates.iter().map(|p| p.placements.len()).sum();
-                layout.plates.len() <= 1 && placed == counts.iter().sum::<usize>()
-            };
-            let layout = self.layout_with(&counts, false);
-            if fits(&layout) {
-                (lo, best, best_counts) = (mid, layout, counts);
-            } else {
-                hi = mid;
-            }
-        }
-        // The full search may still do better for the counts found.
-        if best_counts.iter().any(|&c| c > 0) {
-            let full = self.layout(&best_counts);
-            if full.plates.len() <= 1 && better(&full, &best, &self.bounds, self.settings.gap) {
-                best = full;
-            }
-        }
-        self.top_up(&mut best, &parts, shares);
+        let found = self.largest_fit((self.grid_w * self.grid_h) as f64, counts_for);
+        let mut best = self.finish(&found, |l| self.top_up(l, &parts, &per_copy, &caps));
         best.too_large = too_large;
         best
     }
 
-    /// Adds copies to the single plate until nothing fits, always trying the
-    /// part furthest below its share first.
-    fn top_up(&self, layout: &mut Layout, parts: &[usize], shares: &[f32]) {
+    /// Bisects `0..=hi` for the largest `t` whose `counts_for(t)` all fit on
+    /// one plate and returns those counts. `counts_for` must not decrease as
+    /// `t` grows.
+    fn largest_fit(&self, hi: f64, counts_for: impl Fn(f64) -> Vec<usize>) -> Vec<usize> {
+        let mut best = vec![0; self.meshes.len()];
+        let mut failed: Option<Vec<usize>> = None;
+        let (mut lo, mut hi) = (0.0, hi);
+        for _ in 0..24 {
+            let mid = (lo + hi) * 0.5;
+            let counts = counts_for(mid);
+            if counts == best {
+                lo = mid;
+            } else if failed.as_ref() == Some(&counts) {
+                hi = mid;
+            } else if fits(&self.layout_with(&counts, false), &counts) {
+                (lo, best) = (mid, counts);
+            } else {
+                (hi, failed) = (mid, Some(counts));
+            }
+        }
+        best
+    }
+
+    /// The best one-plate layout of `counts` once `top_up` has filled its
+    /// gaps. The searches above only try strips when they apply; strips keep
+    /// exactly the gap, which the grid that fills gaps cannot match, so a
+    /// raster attempt may leave more room to fill. Every attempt is filled.
+    fn finish(&self, counts: &[usize], top_up: impl Fn(&mut Layout) + Sync) -> Layout {
+        let mut options = Vec::new();
+        if counts.iter().any(|&c| c > 0) {
+            options = self.candidates(counts, true).into_iter().filter(|l| l.plates.len() <= 1).collect();
+        }
+        if options.is_empty() {
+            options.push(Layout::default());
+        }
+        self.pick(
+            options
+                .into_par_iter()
+                .map(|mut l| {
+                    top_up(&mut l);
+                    l
+                })
+                .collect(),
+        )
+    }
+
+    /// Adds copies to the single plate until nothing more fits or every part
+    /// has `caps[i]` copies, always trying first the part with the lowest
+    /// `copies × per_copy[i]`, the one furthest below its target.
+    fn top_up(&self, layout: &mut Layout, parts: &[usize], per_copy: &[f64], caps: &[usize]) {
         if parts.is_empty() {
             return;
         }
@@ -368,18 +457,18 @@ impl<'a> Prepared<'a> {
             layout.plates.push(Plate::default());
         }
         let Some(mut grid) = self.grid_of(&layout.plates[0]) else { return };
-        let mut taken = vec![0.0f64; self.meshes.len()];
-        for p in &layout.plates[0].placements {
-            taken[p.part] += self.unit(p.part) as f64;
-        }
-        let mut open = parts.to_vec();
+        let mut copies = layout.counts(0, self.meshes.len());
+        let mut open: Vec<usize> = parts.iter().copied().filter(|&i| copies[i] < caps[i]).collect();
         while !open.is_empty() {
-            let deficit = |i: usize| taken[i] / f64::from(shares[i]);
-            let (k, &part) = open.iter().enumerate().min_by(|a, b| deficit(*a.1).total_cmp(&deficit(*b.1))).unwrap();
+            let behind = |i: usize| copies[i] as f64 * per_copy[i];
+            let (k, &part) = open.iter().enumerate().min_by(|a, b| behind(*a.1).total_cmp(&behind(*b.1))).unwrap();
             match best_spot(&grid, &self.footprints[part], false) {
                 Some((rotation, gx, gy)) => {
                     self.place(&mut grid, &mut layout.plates[0], part, rotation, gx, gy);
-                    taken[part] += self.unit(part) as f64;
+                    copies[part] += 1;
+                    if copies[part] >= caps[part] {
+                        open.remove(k);
+                    }
                 }
                 None => {
                     open.remove(k);
@@ -390,6 +479,12 @@ impl<'a> Prepared<'a> {
             layout.plates.clear();
         }
     }
+}
+
+/// Every one of `counts` placed, on at most one plate.
+fn fits(layout: &Layout, counts: &[usize]) -> bool {
+    let placed: usize = layout.plates.iter().map(|p| p.placements.len()).sum();
+    layout.plates.len() <= 1 && placed == counts.iter().sum::<usize>()
 }
 
 // Never trade a missing part for a smaller layout. For equal plate counts,
@@ -713,18 +808,49 @@ mod tests {
         let layout = arrange(&[Part { mesh: &cube, count: 16 }], &s);
         assert_eq!(layout.plates.len(), 1);
         assert_eq!(layout.plates[0].placements.len(), 16);
+        assert_eq!(layout.unplaced, vec![0]);
         assert!((layout.plates[0].height - 10.0).abs() < 1e-4);
         assert_valid(&[&cube], &layout, &s);
     }
 
     #[test]
-    fn overflow_opens_a_second_plate() {
+    fn overflow_stays_on_one_plate_and_counts_the_rest() {
+        // 10 mm cubes 2 mm apart: four rows of four fit on 50 mm.
         let cube = cuboid(Vec3::ZERO, Vec3::splat(10.0));
         let s = settings(50.0);
         let layout = arrange(&[Part { mesh: &cube, count: 20 }], &s);
-        assert_eq!(layout.plates.len(), 2);
-        assert_eq!(layout.plates.iter().map(|p| p.placements.len()).sum::<usize>(), 20);
+        assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.plates[0].placements.len(), 16);
+        assert_eq!(layout.unplaced, vec![4]);
         assert_valid(&[&cube], &layout, &s);
+    }
+
+    #[test]
+    fn overflow_keeps_the_parts_in_proportion() {
+        // Four 20 mm squares fit on 46 mm; eight are asked for, four of each.
+        let tall = cuboid(Vec3::ZERO, Vec3::new(20.0, 20.0, 60.0));
+        let short = cuboid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0));
+        let s = settings(46.0);
+        let layout = arrange(&[Part { mesh: &short, count: 4 }, Part { mesh: &tall, count: 4 }], &s);
+        assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.counts(0, 2), vec![2, 2]);
+        assert_eq!(layout.unplaced, vec![2, 2]);
+        assert!((layout.plates[0].height - 60.0).abs() < 1e-4);
+        assert_valid(&[&short, &tall], &layout, &s);
+    }
+
+    #[test]
+    fn overflow_keeps_a_part_asked_for_only_twice() {
+        let cube = cuboid(Vec3::ZERO, Vec3::splat(10.0));
+        let other = cuboid(Vec3::ZERO, Vec3::new(10.0, 10.0, 4.0));
+        let s = settings(50.0);
+        let layout = arrange(&[Part { mesh: &cube, count: 2 }, Part { mesh: &other, count: 100 }], &s);
+        assert_eq!(layout.plates.len(), 1);
+        let counts = layout.counts(0, 2);
+        assert!(counts[0] >= 1, "{counts:?}");
+        assert_eq!(counts[0] + counts[1], 16, "{counts:?}");
+        assert_eq!(layout.unplaced, vec![2 - counts[0], 100 - counts[1]]);
+        assert_valid(&[&cube, &other], &layout, &s);
     }
 
     #[test]
@@ -738,24 +864,13 @@ mod tests {
     }
 
     #[test]
-    fn tall_parts_are_grouped_on_the_first_plate() {
-        let tall = cuboid(Vec3::ZERO, Vec3::new(20.0, 20.0, 60.0));
-        let short = cuboid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0));
-        let s = settings(46.0);
-        let layout = arrange(&[Part { mesh: &short, count: 4 }, Part { mesh: &tall, count: 4 }], &s);
-        assert_eq!(layout.plates.len(), 2);
-        assert!(layout.plates[0].placements.iter().all(|p| p.part == 1));
-        assert!((layout.plates[1].height - 5.0).abs() < 1e-4);
-        assert_valid(&[&short, &tall], &layout, &s);
-    }
-
-    #[test]
     fn oversized_part_is_reported() {
         let big = cuboid(Vec3::ZERO, Vec3::splat(80.0));
         let small = cuboid(Vec3::ZERO, Vec3::splat(5.0));
         let layout = arrange(&[Part { mesh: &big, count: 2 }, Part { mesh: &small, count: 1 }], &settings(50.0));
         assert_eq!(layout.too_large, vec![0]);
         assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.unplaced, vec![2, 0]);
     }
 
     #[test]
@@ -767,6 +882,7 @@ mod tests {
         assert_eq!(layout.too_large, vec![0]);
         assert_eq!(layout.plates.len(), 1);
         assert_eq!(layout.plates[0].height, 20.0);
+        assert_eq!(layout.unplaced, vec![2, 0]);
         assert_valid(&[&tall, &fits], &layout, &s);
     }
 
@@ -818,8 +934,9 @@ mod tests {
             assert_eq!(p.offset, q.offset);
         }
         let locked = arrange(&[Part { mesh: &mesh, count: 11 }], &Settings { rotations: 1, ..s });
-        assert!(locked.plates.len() > 1);
-        assert!(locked.plates.iter().flat_map(|p| &p.placements).all(|p| p.angle == 0.0));
+        assert_eq!(locked.plates.len(), 1);
+        assert!(locked.unplaced[0] > 0);
+        assert!(locked.plates[0].placements.iter().all(|p| p.angle == 0.0));
     }
 
     #[test]
@@ -845,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn parts_never_move_onto_a_lower_plate() {
+    fn taller_parts_also_move_onto_the_first_plate() {
         let low = cuboid(Vec3::ZERO, Vec3::new(30.0, 30.0, 5.0));
         let tall = cuboid(Vec3::ZERO, Vec3::splat(8.0));
         let s = settings(50.0);
@@ -862,7 +979,9 @@ mod tests {
             height: 8.0,
         };
         let layout = prepared.compact(Layout { plates: vec![first, second], ..Default::default() });
-        assert_eq!(layout.plates.len(), 2);
+        assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.plates[0].height, 8.0);
+        assert_valid(&meshes, &layout, &s);
     }
 
     #[test]
@@ -879,7 +998,7 @@ mod tests {
         assert!((0.35..=0.65).contains(&share), "{share} {counts:?}");
         // Nothing more fits: a full plate leaves no room for one more small cube.
         let more = arrange(&[Part { mesh: &big, count: counts[0] }, Part { mesh: &small, count: counts[1] + 1 }], &s);
-        assert!(more.plates.len() > 1, "{counts:?}");
+        assert!(more.unplaced.iter().sum::<usize>() > 0, "{counts:?}");
         assert_valid(&[&big, &small], &layout, &s);
     }
 
@@ -889,6 +1008,7 @@ mod tests {
         let s = settings(50.0);
         let layout = fill(&[&cube], &[100.0], &s);
         assert_eq!(layout.counts(0, 1), vec![16]);
+        assert_eq!(layout.unplaced, vec![0]);
         assert_valid(&[&cube], &layout, &s);
         assert!(fill(&[&cube], &[0.0], &s).plates.is_empty());
     }
