@@ -96,6 +96,14 @@ jobs:
           $path = (Get-ItemProperty HKCU:\Environment).Path
           if (-not ($path -split ';' -contains $dir)) { throw "install folder not in user PATH: $path" }
           if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\SendTo\Hoylu ile tablaya diz.lnk")) { throw "Send to shortcut missing" }
+          # Version information embedded at build time, as Explorer and security prompts read it.
+          foreach ($f in 'hoylu.exe', 'hoylu-app.exe', 'hoylu_thumbnailer.dll') {
+            $info = (Get-Item "$dir\$f").VersionInfo
+            Write-Host "$f : $($info.ProductName) $($info.ProductVersion) / $($info.CompanyName) / $($info.FileDescription)"
+            if ($info.ProductName -ne 'Hoylu' -or -not $info.CompanyName) { throw "$f has no version information" }
+          }
+          $setupInfo = (Get-Item dist\hoylu-setup.exe).VersionInfo
+          if ($setupInfo.ProductName -ne 'Hoylu') { throw "Installer has no version information" }
           $version = & "$dir\hoylu.exe" --version
           if ($LASTEXITCODE -ne 0 -or $version -notmatch '^hoylu (\d+\.\d+\.\d+)$') { throw "Invalid version: $version" }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne ($version -replace '^hoylu ', 'v')) { throw "Tag mismatch: $version" }

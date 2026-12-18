@@ -21,3 +21,6 @@ nesting.workspace = true
 rfd.workspace = true
 serde.workspace = true
 png.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true

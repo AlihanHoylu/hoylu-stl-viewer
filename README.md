@@ -33,6 +33,15 @@ curl.exe -fsSL --retry 3 -o $setup https://github.com/AlihanHoylu/hoylu-stl-view
 if ($LASTEXITCODE -eq 0) { Start-Process -FilePath $setup -ArgumentList '/S' -Wait }
 ```
 
+### Windows güvenlik uyarıları
+
+Hoylu'nun dosyaları henüz dijital olarak imzalı değil. Bu yüzden Windows, kurulum dosyasını tarayıcıdan indirip çalıştırdığınızda uyarı gösterebilir:
+
+- **"Windows kişisel bilgisayarınızı korudu"** (SmartScreen): **Ek bilgi** → **Yine de çalıştır**. Yukarıdaki `curl.exe` komutuyla kurarsanız bu pencere çıkmaz.
+- **Tarayıcı "yaygın olarak indirilmiyor" diyorsa**: indirmenin yanındaki **…** menüsünden **Sakla** → **Yine de sakla**.
+- **Microsoft Defender dosyayı silerse**: Windows Güvenliği → Virüs ve tehdit koruması → Koruma geçmişi → ilgili kayıt → **Cihazda izin ver**. Yanlış alarmları [Microsoft'a bildirebilirsiniz](https://www.microsoft.com/en-us/wdsi/filesubmission).
+- **Akıllı Uygulama Denetimi** (Windows 11) imzasız programlara izin vermez; dosyalar imzalanana kadar bu özellik açıkken Hoylu çalışmaz.
+
 ## Kullanım
 
 Hoylu'nun iki ayrı çalışma ekranı vardır:

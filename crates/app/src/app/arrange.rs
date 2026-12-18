@@ -58,7 +58,8 @@ enum Action {
 impl HoyluApp {
     fn arrange_key(&self) -> LayoutKey {
         let s = &self.settings;
-        let amount = |m: &Model| if s.fill_plate { m.share.to_bits() } else { m.count as u32 };
+        let n = self.arrange.ws.models.len();
+        let amount = |m: &Model| if s.fill_plate { share(m, n).to_bits() } else { m.count as u32 };
         LayoutKey {
             fill: s.fill_plate,
             models: self
@@ -66,7 +67,7 @@ impl HoyluApp {
                 .ws
                 .models
                 .iter()
-                .filter(|m| wanted(m, s.fill_plate))
+                .filter(|m| wanted(m, s.fill_plate, n))
                 .map(|m| (m.id, amount(m), m.generation))
                 .collect(),
             plate: s.plate_mm,
@@ -83,13 +84,14 @@ impl HoyluApp {
     pub(super) fn start_arrange(&mut self, ctx: &egui::Context) {
         let key = self.arrange_key();
         let fill = self.settings.fill_plate;
+        let n = self.arrange.ws.models.len();
         let parts: Vec<(ModelId, Arc<Mesh>, usize, f32)> = self
             .arrange
             .ws
             .models
             .iter()
-            .filter(|m| wanted(m, fill))
-            .map(|m| (m.id, Arc::clone(&m.mesh), m.count, m.share))
+            .filter(|m| wanted(m, fill, n))
+            .map(|m| (m.id, Arc::clone(&m.mesh), m.count, share(m, n)))
             .collect();
         if parts.is_empty() {
             return;
@@ -312,7 +314,11 @@ impl HoyluApp {
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    if fill {
+                    if fill && count == 1 {
+                        ui.label(RichText::new("Tablanın tamamı").color(theme::TEXT_DIM)).on_hover_text(
+                            "Tek parça tablayı tek başına doldurur. Başka parça eklerseniz her birine pay verirsiniz.",
+                        );
+                    } else if fill {
                         ui.label(RichText::new("Pay").color(theme::TEXT_DIM)).on_hover_text(
                             "Bu parçanın tablada kaplayacağı alanın yüzdesi. 0 parçayı dışarıda bırakır.",
                         );
@@ -340,7 +346,7 @@ impl HoyluApp {
                 }
             }
             let total: f32 = self.arrange.ws.models.iter().map(|m| m.share).sum();
-            if fill && !self.arrange.ws.models.is_empty() && (total - 100.0).abs() > 0.05 {
+            if fill && count > 1 && (total - 100.0).abs() > 0.05 {
                 let text = if total > 0.0 {
                     format!("Payların toplamı %{total:.0}; aralarındaki oran korunur.")
                 } else {
@@ -395,7 +401,8 @@ impl HoyluApp {
 
         ui.add_space(6.0);
         let copies: usize = self.arrange.ws.models.iter().map(|m| m.count).sum();
-        let any = self.arrange.ws.models.iter().any(|m| wanted(m, fill));
+        let n = self.arrange.ws.models.len();
+        let any = self.arrange.ws.models.iter().any(|m| wanted(m, fill, n));
         if self.arrange.running {
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -516,9 +523,14 @@ impl HoyluApp {
     }
 }
 
+/// A part's share of the filled plate out of `parts` parts; a part on its own fills all of it.
+fn share(m: &Model, parts: usize) -> f32 {
+    if parts == 1 { 100.0 } else { m.share }
+}
+
 /// Whether a part takes part in the layout: copies to place, or a share of the plate.
-fn wanted(m: &Model, fill: bool) -> bool {
-    if fill { m.share > 0.0 } else { m.count > 0 }
+fn wanted(m: &Model, fill: bool, parts: usize) -> bool {
+    if fill { share(m, parts) > 0.0 } else { m.count > 0 }
 }
 
 fn mm(value: &mut f32, range: std::ops::RangeInclusive<f32>, speed: f32) -> egui::DragValue<'_> {

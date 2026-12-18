@@ -15,15 +15,30 @@ Unicode true
 !define VERB_NAME "Hoylu ile tablaya diz"
 !define FOLDER_VERB "Software\Classes\Directory\shell\HoyluArrange"
 !define BACKGROUND_VERB "Software\Classes\Directory\Background\shell\HoyluArrange"
+!define PUBLISHER "Hoylu"
+!define URL "https://github.com/AlihanHoylu/hoylu-stl-viewer"
 
 Name "Hoylu ${VERSION}"
 OutFile "..\dist\hoylu-setup-${VERSION}.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\Hoylu"
 SetCompressor /SOLID lzma
+Icon "..\assets\hoylu.ico"
+UninstallIcon "..\assets\hoylu.ico"
 
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\Turkish.nlf"
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\English.nlf"
+
+; Shown in the file's properties and by Windows security prompts.
+VIProductVersion "${VERSION}.0"
+VIFileVersion "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_TURKISH} "ProductName" "Hoylu"
+VIAddVersionKey /LANG=${LANG_TURKISH} "CompanyName" "${PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_TURKISH} "FileDescription" "Hoylu kurulumu"
+VIAddVersionKey /LANG=${LANG_TURKISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_TURKISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_TURKISH} "LegalCopyright" "GPL-3.0-or-later, github.com/AlihanHoylu/hoylu-stl-viewer"
+VIAddVersionKey /LANG=${LANG_TURKISH} "OriginalFilename" "hoylu-setup-${VERSION}.exe"
 
 Page directory
 Page instfiles
@@ -88,6 +103,8 @@ Section
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Hoylu"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "${URL}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'

@@ -32,12 +32,16 @@ fn main() -> eframe::Result {
         app::Screen::Viewer
     };
     let screenshot = std::env::var_os("HOYLU_SCREENSHOT").map(PathBuf::from);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Hoylu")
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([960.0, 620.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Hoylu")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([960.0, 620.0])
-            .with_drag_and_drop(true),
+        viewport,
         multisampling: scene::MSAA_SAMPLES as u16,
         depth_buffer: scene::DEPTH_BITS,
         ..Default::default()
@@ -47,6 +51,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::HoyluApp::new(cc, files, screen, screenshot)?))),
     )
+}
+
+/// The window and taskbar icon, drawn by scripts/make-icon.py.
+fn icon() -> Option<egui::IconData> {
+    let png = include_bytes!("../../../assets/hoylu.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut rgba).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    rgba.truncate(info.buffer_size());
+    Some(egui::IconData { rgba, width: info.width, height: info.height })
 }
 
 fn stl_files_in(dir: &Path) -> Vec<PathBuf> {
@@ -59,4 +76,14 @@ fn stl_files_in(dir: &Path) -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_icon_decodes() {
+        let icon = super::icon().expect("assets/hoylu.png must be 8-bit RGBA");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }
