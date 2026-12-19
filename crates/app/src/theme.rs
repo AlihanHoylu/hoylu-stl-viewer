@@ -459,6 +459,7 @@ pub enum Icon {
     Settings,
     Panel,
     Keyboard,
+    Link,
     Open,
     Save,
     Plus,
@@ -487,6 +488,11 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
         painter.add(Shape::closed_line(points.iter().map(|&(x, y)| p(x, y)).collect(), stroke));
     };
     match icon {
+        Icon::Link => {
+            line(&[(0.37, 0.40), (0.56, 0.21), (0.73, 0.20), (0.86, 0.33), (0.86, 0.49), (0.65, 0.70)]);
+            line(&[(0.63, 0.60), (0.44, 0.79), (0.27, 0.80), (0.14, 0.67), (0.14, 0.51), (0.35, 0.30)]);
+            line(&[(0.39, 0.61), (0.61, 0.39)]);
+        }
         Icon::Keyboard => {
             painter.rect_stroke(Rect::from_min_max(p(0.02, 0.16), p(0.98, 0.84)), 2, stroke, StrokeKind::Inside);
             for x in [0.23, 0.41, 0.59, 0.77] {

@@ -44,7 +44,9 @@ fn flip(mesh: &mut Mesh, index: &mut Incidence, f: usize, limit: f64) -> bool {
         |[a, b, _]: [u32; 3]| mesh.positions[a as usize].as_dvec3().distance(mesh.positions[b as usize].as_dvec3());
     let edge = sides(t).into_iter().max_by(|&a, &b| length(a).total_cmp(&length(b))).unwrap();
     let [a, b, c] = edge;
-    if length(edge) > limit {
+    // A genuinely collinear split can be retriangulated even when the
+    // long diagonal exceeds the near-collinear sliver threshold.
+    if length(edge) > limit && normal(mesh, t).length() >= 2e-10 {
         return false;
     }
     let adjacent = &index[&key(a, b)];

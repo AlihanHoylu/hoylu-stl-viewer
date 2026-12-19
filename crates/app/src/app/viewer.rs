@@ -1,6 +1,7 @@
 //! "Model hazırlama": open one model, see its defects, repair it, support it
 //! for printing and save it. Opening another file replaces it.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText};
@@ -16,12 +17,17 @@ use super::{
 use crate::scene::{Draw, DrawKind, ModelId, SceneResources};
 use crate::theme::{self, Button, Icon};
 
-/// Holes listed per model; the rest are summarised.
-const MAX_LISTED_HOLES: usize = 100;
+enum Repair {
+    Auto,
+    Add(Vec<PathBuf>),
+    Fill(usize),
+}
 
 enum Action {
     Focus(Vec3, f32),
-    Repair(ModelId),
+    Repair(ModelId, Repair),
+    PickParts(ModelId),
+    UndoRepair,
     Save(ModelId),
     SendToPlate(ModelId),
     Remove(ModelId),
@@ -71,8 +77,22 @@ impl HoyluApp {
 
         for action in actions {
             match action {
-                Action::Focus(point, size) => self.viewer.camera.focus(point, size),
-                Action::Repair(id) => self.start_repair(id, &ctx),
+                Action::Focus(point, size) => {
+                    self.settings.show_defects = true;
+                    self.supports.show = false;
+                    self.viewer.camera.focus(point, size);
+                }
+                Action::Repair(id, op) => self.start_repair(id, op, &ctx),
+                Action::PickParts(id) => {
+                    let mut dialog = rfd::FileDialog::new().add_filter("STL", &["stl"]);
+                    if let Some(dir) = self.viewer.models.first().and_then(|m| m.path.parent()) {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(paths) = dialog.pick_files().filter(|p| !p.is_empty()) {
+                        self.start_repair(id, Repair::Add(paths), &ctx);
+                    }
+                }
+                Action::UndoRepair => self.undo_repair(),
                 Action::Save(id) => self.save(id),
                 Action::SendToPlate(id) => self.send_to_plate(id),
                 Action::Remove(id) => self.remove(Screen::Viewer, id),
@@ -132,20 +152,50 @@ impl HoyluApp {
                 });
             });
         }
-        for model in &mut self.viewer.models {
-            model_card(ui, model, actions, &mut self.settings.show_defects);
+        if let Some(model) = self.viewer.models.first_mut() {
+            let eligibility = self.supports.eligibility(model);
+            let can_undo = self.viewer.undo.as_ref().is_some_and(|u| u.id == model.id);
+            model_card(ui, model, actions, &mut self.settings.show_defects, eligibility.is_ok(), can_undo);
+            self.support_ui(ui, eligibility);
         }
-        self.support_ui(ui);
     }
 
-    fn start_repair(&mut self, id: ModelId, ctx: &egui::Context) {
+    fn undo_repair(&mut self) {
+        let Some(old) = self.viewer.undo.take() else { return };
+        let Some(model) = self.viewer.models.iter_mut().find(|m| m.id == old.id) else { return };
+        self.supports.cancel_for(model.id);
+        model.mesh = old.mesh;
+        model.report = old.report;
+        model.repaired = old.summary;
+        model.generation += 1;
+        let lines = super::defect_lines(&model.mesh, &model.report, model.repaired.is_some());
+        SceneResources::upload_mesh(&self.gpu, model.id, &model.mesh, &lines);
+        self.fit(Screen::Viewer);
+    }
+
+    fn start_repair(&mut self, id: ModelId, op: Repair, ctx: &egui::Context) {
         let Some(model) = self.viewer.models.iter_mut().find(|m| m.id == id) else { return };
+        if model.repairing {
+            return;
+        }
+        self.supports.cancel_for(model.id);
         model.repairing = true;
         let (mesh, tx, ctx) = (Arc::clone(&model.mesh), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let (mesh, summary) = mesh_repair::repair(&mesh, &mesh_repair::Options::default());
-            let report = analyze(&mesh);
-            let _ = tx.send(super::Message::Repaired { id, mesh, report, summary });
+            let options = mesh_repair::Options::default();
+            let result = match op {
+                Repair::Fill(index) => mesh_repair::fill_hole(&mesh, index).map_err(str::to_owned),
+                Repair::Auto => Ok(mesh_repair::autofix(&mesh, &options)),
+                Repair::Add(paths) => add_parts(&mesh, &paths, &options),
+            };
+            let message = match result {
+                Ok((mesh, summary)) => {
+                    let report = analyze(&mesh);
+                    super::Message::Repaired { id, mesh, report, summary }
+                }
+                Err(reason) => super::Message::RepairFailed { id, reason },
+            };
+            let _ = tx.send(message);
             ctx.request_repaint();
         });
     }
@@ -208,7 +258,36 @@ impl HoyluApp {
     }
 }
 
-fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>, show_defects: &mut bool) {
+/// Rhino exports retain a common origin. Import all or none and do not
+/// arrange, scale or centre individual parts before the union.
+fn add_parts(
+    mesh: &mesh_core::Mesh,
+    paths: &[PathBuf],
+    options: &mesh_repair::Options,
+) -> Result<(mesh_core::Mesh, mesh_repair::Summary), String> {
+    let mut soup: Vec<_> = mesh.iter_triangles().collect();
+    for path in paths {
+        let part = stl::read_file(path).map_err(|e| format!("{} okunamadı ({e})", file_name(path)))?;
+        if part.is_empty() || part.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(format!("{} geçerli bir model içermiyor.", file_name(path)));
+        }
+        soup.extend(part);
+    }
+    let merged = mesh_core::Mesh::from_triangles(&soup);
+    drop(soup);
+    let (result, mut summary) = mesh_repair::autofix(&merged, options);
+    summary.added_files = paths.len();
+    Ok((result, summary))
+}
+
+fn model_card(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &mut Vec<Action>,
+    show_defects: &mut bool,
+    can_support: bool,
+    can_undo: bool,
+) {
     let colors = theme::colors(ui);
     let r = &model.report;
     theme::card(ui).show(ui, |ui| {
@@ -251,6 +330,12 @@ fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>, s
         ui.set_width(ui.available_width());
         let outcome = model.repaired.as_ref().map(|s| s.outcome(r));
         let (color, status) = match outcome {
+            Some(_) if !r.holes.is_empty() => (colors.warning, "Açık sınırlar kaldı"),
+            _ if can_support
+                && (!r.is_print_ready() || !r.degenerate_triangles.is_empty() || !r.duplicate_triangles.is_empty()) =>
+            {
+                (colors.warning, "Uyarılar var · Destekleme açık")
+            }
             Some(Outcome::Unresolved) => (colors.danger, "Otomatik onarım yapılamadı"),
             Some(Outcome::Partial) => (colors.warning, "Kısmen onarıldı"),
             Some(Outcome::Repaired) => (colors.success, "Onarıldı, baskıya hazır"),
@@ -270,15 +355,41 @@ fn model_card(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>, s
                 ui.add(egui::Spinner::new().size(18.0).color(colors.accent));
                 ui.label("Onarılıyor…");
             });
-        } else if matches!(outcome, None | Some(Outcome::Partial)) && !r.is_print_ready() {
-            let repair = Button::primary("Onar").icon(Icon::Repair).wide().height(40.0);
-            let hint = "Çatlakları diker, ters yüzleri düzeltir ve delikleri kapatır. Sonra modeli yeniden denetler.";
+        } else if !r.is_print_ready()
+            || r.shells.len() > 1
+            || !r.degenerate_triangles.is_empty()
+            || !r.duplicate_triangles.is_empty()
+        {
+            let repair = Button::primary("Onar · AutoFix").icon(Icon::Repair).wide().height(40.0);
+            let hint = "Kesişen katıları birleştirir, artık yüzleri temizler ve delikleri kapatır.";
             if ui.add(repair).on_hover_text(hint).clicked() {
-                actions.push(Action::Repair(model.id));
+                actions.push(Action::Repair(model.id, Repair::Auto));
             }
         }
+        if !model.repairing
+            && ui
+                .add(Button::ghost("STL ekle ve birleştir…").icon(Icon::Plus).small())
+                .on_hover_text(
+                    "Aynı Rhino sahnesinden çıkan STL dosyalarını kendi konumlarında ekler ve AutoFix uygular.",
+                )
+                .clicked()
+        {
+            actions.push(Action::PickParts(model.id));
+        }
         if let Some(s) = &model.repaired {
+            if s.joined_shells > 0 {
+                ui.label(RichText::new(format!("Birleşme sonrası {} kabuk kaldı.", r.shells.len())).small());
+            }
+            if s.discarded_shells > 0 {
+                ui.label(RichText::new(format!("{} artık kabuk temizlendi.", s.discarded_shells)).small());
+            }
+            if r.shells.len() > 1 && (s.union_skipped > 0 || s.added_files > 0 || s.joined_shells == 0) {
+                ui.label(RichText::new("Birleşmeyen gövdeler ayrı korundu.").small().color(colors.text_dim));
+            }
             repair_summary_ui(ui, model.id, s);
+        }
+        if can_undo && !model.repairing && ui.add(Button::ghost("Son işlemi geri al").small()).clicked() {
+            actions.push(Action::UndoRepair);
         }
         holes_ui(ui, model, actions);
     });
@@ -302,7 +413,12 @@ fn issues_ui(ui: &mut egui::Ui, model: &Model) {
     let colors = theme::colors(ui);
     let r = &model.report;
     let rows = [
-        (r.open_edges.len(), color32(OPEN_EDGE), "Açık kenar", "Bir yüzün sınırında açık kalan kenarlar."),
+        (
+            r.open_edges.len(),
+            color32(if model.repaired.is_some() { super::REMAINING_HOLE } else { OPEN_EDGE }),
+            "Açık kenar",
+            "Bir yüzün sınırında açık kalan kenarlar.",
+        ),
         (
             r.non_manifold_edges.len(),
             color32(NON_MANIFOLD_EDGE),
@@ -349,11 +465,14 @@ fn issues_ui(ui: &mut egui::Ui, model: &Model) {
 
 fn repair_summary_ui(ui: &mut egui::Ui, id: ModelId, s: &mesh_repair::Summary) {
     let colors = theme::colors(ui);
-    if !s.changed() && s.holes_left == 0 {
+    if !s.changed() && s.holes_left == 0 && s.union_skipped == 0 {
         return;
     }
     let lines = [
+        ("Eklenen STL", s.added_files),
         ("Silinen bozuk/çift üçgen", s.removed_triangles),
+        ("Silinen artık kabuk", s.discarded_shells),
+        ("Birleşmeyle azalan kabuk", s.joined_shells),
         ("Birleştirilen köşe", s.stitched_vertices),
         ("Yönü düzeltilen üçgen", s.flipped_triangles),
         ("Kapatılan delik", s.holes_filled),
@@ -380,33 +499,70 @@ fn holes_ui(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     if holes.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(format!("Delikler ({})", group(holes.len()))).id_salt(("holes", model.id)).show(
-        ui,
-        |ui| {
+    egui::CollapsingHeader::new(format!("Delikler ({})", group(holes.len())))
+        .id_salt(("holes", model.id, model.generation, model.repaired.is_some()))
+        .default_open(model.repaired.is_some())
+        .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            for (i, hole) in holes.iter().take(MAX_LISTED_HOLES).enumerate() {
-                ui.horizontal(|ui| {
-                    let focus = Button::ghost("Odakla").icon(Icon::Target).small();
-                    if ui.add(focus).on_hover_text("Kamerayı bu deliğe çevir").clicked() {
-                        actions.push(Action::Focus(hole.center, hole.perimeter / std::f32::consts::PI));
+            let height = 28.0;
+            egui::ScrollArea::vertical().max_height(180.0).id_salt(("hole-list", model.id)).show_rows(
+                ui,
+                height,
+                holes.len(),
+                |ui, rows| {
+                    for i in rows {
+                        let hole = &holes[i];
+                        ui.horizontal(|ui| {
+                            ui.set_height(height);
+                            let label = format!("#{}", i + 1);
+                            let focus = Button::ghost(&label).icon(Icon::Target).small();
+                            if ui.add(focus).on_hover_text("Bu açıklığa odaklan").clicked() {
+                                actions.push(Action::Focus(hole.center, hole.perimeter / std::f32::consts::PI));
+                            }
+                            ui.label(RichText::new(format!("{:.2} mm", hole.perimeter)).small().color(colors.text_dim))
+                                .on_hover_text(format!("{} kenar · sınır çevresi", hole.vertices.len()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if hole.closed && hole.vertices.len() >= 3 {
+                                    if ui
+                                        .add_enabled(!model.repairing, Button::new("Deliği kapat").small())
+                                        .on_hover_text("Fill Hole · Yalnızca bu açıklığı kapat")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Repair(model.id, Repair::Fill(i)));
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Açık zincir").small().color(colors.warning))
+                                        .on_hover_text("Sınır uçları birleşmeden delik kapatılamaz.");
+                                }
+                            });
+                        });
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "#{} · {} kenar · çevre {:.2} mm",
-                            i + 1,
-                            hole.vertices.len(),
-                            hole.perimeter
-                        ))
-                        .color(colors.text_dim),
-                    );
-                });
-            }
-            if holes.len() > MAX_LISTED_HOLES {
-                ui.label(
-                    RichText::new(format!("… ve {} delik daha", group(holes.len() - MAX_LISTED_HOLES)))
-                        .color(colors.text_dim),
-                );
-            }
-        },
-    );
+                },
+            );
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::primitives::cuboid;
+
+    #[test]
+    fn additional_stl_keeps_its_position_and_is_unioned() {
+        let base = cuboid(Vec3::ZERO, Vec3::ONE);
+        let extra = cuboid(0.5 * Vec3::X, Vec3::ONE + 0.5 * Vec3::X);
+        let path = std::env::temp_dir().join(format!("hoylu-join-{}.stl", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        stl::write_binary(file, extra.iter_triangles()).unwrap();
+        let result = add_parts(&base, std::slice::from_ref(&path), &mesh_repair::Options::default());
+        std::fs::remove_file(&path).unwrap();
+        let (merged, s) = result.unwrap();
+        assert_eq!(s.added_files, 1);
+        let report = analyze(&merged);
+        assert!(report.is_print_ready());
+        assert_eq!(report.shells.len(), 1);
+        assert_eq!(report.bounds.size().x, 1.5);
+        assert_eq!(base.bounds().size().x, 1.0);
+        assert!(add_parts(&base, &[path], &mesh_repair::Options::default()).is_err());
+    }
 }

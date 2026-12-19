@@ -3,6 +3,7 @@
 //! plates). The two work screens keep their own models and camera.
 
 mod arrange;
+mod connections;
 mod home;
 mod preferences;
 mod support_panel;
@@ -28,6 +29,7 @@ use crate::theme::{self, Button, Icon};
 const PALETTE: [[f32; 4]; 4] =
     [[0.55, 0.62, 0.72, 1.0], [0.78, 0.68, 0.52, 1.0], [0.55, 0.72, 0.60, 1.0], [0.68, 0.60, 0.78, 1.0]];
 const OPEN_EDGE: [f32; 4] = [1.0, 0.15, 0.15, 1.0];
+const REMAINING_HOLE: [f32; 4] = [1.0, 0.8, 0.05, 1.0];
 const NON_MANIFOLD_EDGE: [f32; 4] = [1.0, 0.6, 0.0, 1.0];
 const FLIPPED_EDGE: [f32; 4] = [0.85, 0.3, 0.95, 1.0];
 /// Files listed under "Son açılanlar" on the main menu.
@@ -56,6 +58,7 @@ struct Settings {
     fill_plate: bool,
     /// Files opened for viewing, newest first.
     recent: Vec<PathBuf>,
+    mcp_root: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -74,6 +77,7 @@ impl Default for Settings {
             rotation_steps: 4,
             fill_plate: false,
             recent: Vec::new(),
+            mcp_root: None,
         }
     }
 }
@@ -117,12 +121,20 @@ struct Model {
     origin: Option<(ModelId, u32)>,
 }
 
+struct RepairSnapshot {
+    id: ModelId,
+    mesh: Arc<Mesh>,
+    report: Report,
+    summary: Option<mesh_repair::Summary>,
+}
+
 /// Models and camera of one work screen.
 #[derive(Default)]
 struct Workspace {
     models: Vec<Model>,
     loading: Vec<PathBuf>,
     camera: OrbitCamera,
+    undo: Option<RepairSnapshot>,
 }
 
 impl Workspace {
@@ -138,6 +150,7 @@ impl Workspace {
 /// Results of background work.
 enum Message {
     Loaded { screen: Screen, path: PathBuf, result: Result<(Mesh, Report), String>, elapsed: Duration },
+    RepairFailed { id: ModelId, reason: String },
     Repaired { id: ModelId, mesh: Mesh, report: Report, summary: mesh_repair::Summary },
     Arranged(arrange::Arranged),
     Supported(Box<support_panel::Finished>),
@@ -146,6 +159,7 @@ enum Message {
 pub struct HoyluApp {
     settings: Settings,
     preferences: Option<preferences::Page>,
+    connections: Option<connections::Panel>,
     hide_model_panel: bool,
     home_started: Option<f64>,
     screen: Screen,
@@ -187,6 +201,7 @@ impl HoyluApp {
         let mut app = HoyluApp {
             settings,
             preferences: None,
+            connections: None,
             hide_model_panel: false,
             home_started: None,
             screen,
@@ -300,7 +315,7 @@ impl HoyluApp {
                             let id = self.new_id();
                             // Plate layouts never show defects.
                             let defects =
-                                if screen == Screen::Viewer { defect_lines(&mesh, &report) } else { Vec::new() };
+                                if screen == Screen::Viewer { defect_lines(&mesh, &report, false) } else { Vec::new() };
                             SceneResources::upload_mesh(&self.gpu, id, &mesh, &defects);
                             if screen == Screen::Viewer {
                                 self.remember(&path);
@@ -326,17 +341,35 @@ impl HoyluApp {
                         Err(e) => self.errors.push(format!("{}: {e}", file_name(&path))),
                     }
                 }
+                Message::RepairFailed { id, reason } => {
+                    if let Some(model) = self.viewer.models.iter_mut().find(|m| m.id == id) {
+                        model.repairing = false;
+                        self.errors.push(reason);
+                    }
+                }
                 Message::Repaired { id, mesh, report, summary } => {
-                    // The model may have been removed while it was being repaired.
                     let Some(model) = self.viewer.models.iter_mut().find(|m| m.id == id) else { continue };
                     if summary.changed() {
-                        SceneResources::upload_mesh(&self.gpu, id, &mesh, &defect_lines(&mesh, &report));
-                        model.mesh = Arc::new(mesh);
-                        model.report = report;
+                        self.viewer.undo = Some(RepairSnapshot {
+                            id,
+                            mesh: std::mem::replace(&mut model.mesh, Arc::new(mesh)),
+                            report: std::mem::replace(&mut model.report, report),
+                            summary: model.repaired.take(),
+                        });
                         model.generation += 1;
                     }
                     model.repairing = false;
+                    let refit = summary.added_files > 0 || summary.discarded_shells > 0;
                     model.repaired = Some(summary);
+                    SceneResources::upload_mesh(
+                        &self.gpu,
+                        id,
+                        &model.mesh,
+                        &defect_lines(&model.mesh, &model.report, true),
+                    );
+                    if refit {
+                        self.fit(Screen::Viewer);
+                    }
                 }
                 Message::Arranged(arranged) => {
                     self.arrange.running = false;
@@ -357,8 +390,13 @@ impl HoyluApp {
     }
 
     fn remove(&mut self, screen: Screen, id: ModelId) {
+        self.supports.cancel_for(id);
         SceneResources::remove_mesh(&self.gpu, id);
-        self.workspace(screen).models.retain(|m| m.id != id);
+        let ws = self.workspace(screen);
+        ws.models.retain(|m| m.id != id);
+        if ws.undo.as_ref().is_some_and(|u| u.id == id) {
+            ws.undo = None;
+        }
     }
 
     fn remove_all(&mut self, screen: Screen) {
@@ -473,9 +511,10 @@ impl eframe::App for HoyluApp {
             Screen::Arrange => self.arrange_screen(ui),
         }
         if let Some(page) = &mut self.preferences
-            && preferences::show(&ctx, &mut self.settings, page)
+            && preferences::show(&ctx, &mut self.settings, page, &mut self.connections)
         {
             self.preferences = None;
+            self.connections = None;
         }
         if self.titled != Some(self.screen) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.screen.title().into()));
@@ -539,10 +578,10 @@ fn side_panel(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn defect_lines(mesh: &Mesh, report: &Report) -> Vec<LineVertex> {
+fn defect_lines(mesh: &Mesh, report: &Report, repaired: bool) -> Vec<LineVertex> {
     let mut lines = Vec::new();
     for (edges, color) in [
-        (&report.open_edges, OPEN_EDGE),
+        (&report.open_edges, if repaired { REMAINING_HOLE } else { OPEN_EDGE }),
         (&report.non_manifold_edges, NON_MANIFOLD_EDGE),
         (&report.flipped_edges, FLIPPED_EDGE),
     ] {

@@ -18,6 +18,7 @@ pub mod candidates;
 pub mod features;
 pub mod layers;
 pub mod mesher;
+pub mod orientation;
 pub mod profile;
 pub mod ring;
 pub mod select;
@@ -26,7 +27,7 @@ pub mod tree;
 use std::time::{Duration, Instant};
 
 use mesh_core::glam::{Mat4, Vec3};
-use mesh_core::{Mesh, analyze as check_mesh};
+use mesh_core::{Mesh, Report, analyze as check_mesh};
 use mesh_query::Bvh;
 use serde::Serialize;
 
@@ -41,11 +42,12 @@ pub use tree::{RouteError, Segment, SegmentKind, Strut};
 /// Why a model cannot be supported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupportError {
+    Cancelled,
+    NoOrientation,
     Empty,
     /// Holes or bad edges make the inside of the model ambiguous: repair it first.
     NotPrintReady {
         open_edges: usize,
-        non_manifold_edges: usize,
         flipped_edges: usize,
         inverted_shells: usize,
     },
@@ -54,11 +56,15 @@ pub enum SupportError {
 impl std::fmt::Display for SupportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SupportError::Cancelled => f.write_str("Yön araması iptal edildi."),
+            SupportError::NoOrientation => {
+                f.write_str("Denenen yönlerde baskı hacmine sığan bir destek yerleşimi bulunamadı.")
+            }
             SupportError::Empty => f.write_str("Model boş."),
-            SupportError::NotPrintReady { open_edges, non_manifold_edges, flipped_edges, inverted_shells } => write!(
+            SupportError::NotPrintReady { open_edges, flipped_edges, inverted_shells } => write!(
                 f,
-                "Model baskıya hazır değil ({open_edges} açık kenar, {non_manifold_edges} üç yüzün paylaştığı kenar, \
-                 {flipped_edges} ters yüz, {inverted_shells} ters kabuk). Önce onarın: hoylu repair"
+                "Önce modeli onarın ({open_edges} açık kenar, \
+                 {flipped_edges} ters yönlü kenar, {inverted_shells} ters kabuk)."
             ),
         }
     }
@@ -90,6 +96,8 @@ pub struct ModelAnalysis {
     /// cannot print, and turning the model can flip their tiny volume's sign,
     /// so they are not counted as inverted.
     pub negligible_shells: usize,
+    /// Unbalanced contacts allow a preview, but slices may be incomplete.
+    pub unbalanced_edges: usize,
     pub bounds: [[f32; 3]; 2],
     pub layers: LayerAnalysis,
     pub features: Features,
@@ -195,7 +203,7 @@ pub fn generate(mesh: &Mesh, profile: &Profile) -> Result<Generated, SupportErro
     let mut round = 0;
     let (selection, struts) = loop {
         round += 1;
-        let selection = select::select(&plan, &excluded);
+        let mut selection = select::select(&plan, &excluded);
         let routed: Vec<Result<Strut, RouteError>> = {
             use rayon::prelude::*;
             selection
@@ -216,6 +224,20 @@ pub fn generate(mesh: &Mesh, profile: &Profile) -> Result<Generated, SupportErro
         }
         unroutable.extend(failed);
         if done {
+            // At the retry limit, a selected tip may still have no shaft.
+            // Only routed supports count towards validation and orientation ranking.
+            if routed.iter().any(Result::is_err) {
+                selection.chosen.retain(|c| !excluded[c.candidate as usize]);
+                let mut covered = vec![false; plan.demands.len()];
+                for choice in &selection.chosen {
+                    for &id in &choice.covers {
+                        covered[id as usize] = true;
+                    }
+                }
+                selection.unreached = (0..covered.len()).filter(|&i| !covered[i]).map(|i| i as u32).collect();
+                selection.total_cost =
+                    selection.chosen.iter().map(|c| plan.candidates[c.candidate as usize].cost.total).sum();
+            }
             break (selection, routed.into_iter().filter_map(Result::ok).collect::<Vec<_>>());
         }
     };
@@ -234,7 +256,7 @@ pub fn generate(mesh: &Mesh, profile: &Profile) -> Result<Generated, SupportErro
     let volume = |m: &Mesh| check_mesh(m).shells.iter().map(|s| s.signed_volume).sum::<f64>();
     let raft_area_mm2 = check.area_mm2.first().copied().unwrap_or(0.0);
     let validation = Validation {
-        ok: floating.is_empty() && selection.unreached.is_empty(),
+        ok: analysis.unbalanced_edges == 0 && floating.is_empty() && selection.unreached.is_empty(),
         unreached: selection.unreached.len(),
         floating,
         support_volume_mm3: volume(&supports),
@@ -247,6 +269,11 @@ pub fn generate(mesh: &Mesh, profile: &Profile) -> Result<Generated, SupportErro
     Ok(Generated { placement, struts, unroutable, validation, supports })
 }
 
+/// Recheck a supported part after its final plate transform on the printer pixel grid.
+pub fn floating_regions(mesh: &Mesh, profile: &Profile) -> usize {
+    layers::analyze_layers(mesh, profile).unabsorbed().filter(|i| i.layer > 0).count()
+}
+
 /// Meshes of every strut, plus one raft under all their bases.
 fn build_supports(struts: &[Strut], profile: &Profile) -> Mesh {
     let s = &profile.supports;
@@ -254,9 +281,7 @@ fn build_supports(struts: &[Strut], profile: &Profile) -> Mesh {
     let mut outline = Vec::new();
     let base_r = s.base.diameter * 0.5 + s.raft.as_ref().map_or(0.0, |r| r.margin);
     for strut in struts {
-        for g in &strut.segments {
-            mesher::frustum(&mut out, Vec3::from(g.from), Vec3::from(g.to), g.r_from, g.r_to, s.segments);
-        }
+        mesher::strut(&mut out, &strut.segments, s.segments);
         if let Some(b) = strut.bend {
             mesher::ball(&mut out, Vec3::from(b), s.shaft_diameter * 0.5, s.segments);
         }
@@ -272,29 +297,57 @@ fn build_supports(struts: &[Strut], profile: &Profile) -> Mesh {
     out
 }
 
-fn analyze_indexed(mesh: &Mesh, profile: &Profile) -> Result<(ModelAnalysis, Bvh), SupportError> {
-    if mesh.triangles.is_empty() {
+/// Shared by the panel and the engine. Multiple-face contacts may be
+/// previewed. Unbalanced contacts also prevent a positive final validation.
+/// Returns the number of closed shells smaller than one printer voxel.
+pub fn check_model(report: &Report, profile: &Profile) -> Result<usize, SupportError> {
+    if report.triangles == 0 {
         return Err(SupportError::Empty);
     }
-    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-    let start = Instant::now();
-    let report = check_mesh(mesh);
     let voxel = f64::from(profile.printer.pixel_um[0] * profile.printer.pixel_um[1] * profile.printer.layer_um) * 1e-9;
-    let negligible = |s: &mesh_core::analysis::Shell| s.signed_volume.abs() < voxel;
-    let inverted = report.shells.iter().filter(|s| s.is_inverted() && !negligible(s)).count();
-    if !report.open_edges.is_empty()
-        || !report.non_manifold_edges.is_empty()
-        || !report.flipped_edges.is_empty()
-        || inverted > 0
-    {
+    let mut negligible_shells = 0;
+    let mut inverted = 0;
+    for shell in &report.shells {
+        if shell.signed_volume.abs() < voxel {
+            negligible_shells += usize::from(shell.closed);
+        } else if shell.is_inverted() {
+            inverted += 1;
+        }
+    }
+    if !report.open_edges.is_empty() || !report.flipped_edges.is_empty() || inverted > 0 {
         return Err(SupportError::NotPrintReady {
             open_edges: report.open_edges.len(),
-            non_manifold_edges: report.non_manifold_edges.len(),
             flipped_edges: report.flipped_edges.len(),
             inverted_shells: inverted,
         });
     }
-    let negligible_shells = report.shells.iter().filter(|s| s.closed && negligible(s)).count();
+    Ok(negligible_shells)
+}
+
+/// A repeated face may be the only reason its three edges look unbalanced.
+/// Try a working copy, then run the usual geometry check during generation.
+pub fn retry_without_duplicates(report: &Report) -> bool {
+    report.unbalanced_edges > 0
+        && !report.duplicate_triangles.is_empty()
+        && report.open_edges.is_empty()
+        && report.flipped_edges.is_empty()
+        && report.inverted_shells() == 0
+}
+
+/// Remove only exact repetitions in the same winding. Opposite faces can
+/// be boundaries of touching solids and must remain paired.
+pub fn remove_repeated_faces(prepared: &mut Mesh) {
+    let mut seen = std::collections::HashSet::with_capacity(prepared.triangles.len());
+    prepared.triangles.retain(|&[a, b, c]| seen.insert([a, b, c].min([b, c, a]).min([c, a, b])));
+}
+
+fn analyze_indexed(mesh: &Mesh, profile: &Profile) -> Result<(ModelAnalysis, Bvh), SupportError> {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let start = Instant::now();
+    let report = check_mesh(mesh);
+    let negligible_shells = check_model(&report, profile)?;
+    let unbalanced_edges = report.unbalanced_edges;
+    drop(report);
     let mut timings = Timings { check_ms: ms(start.elapsed()), ..Default::default() };
     let start = Instant::now();
     let bvh = Bvh::new(mesh);
@@ -309,6 +362,7 @@ fn analyze_indexed(mesh: &Mesh, profile: &Profile) -> Result<(ModelAnalysis, Bvh
     let analysis = ModelAnalysis {
         triangles: mesh.triangles.len(),
         negligible_shells,
+        unbalanced_edges,
         bounds: [b.min.to_array(), b.max.to_array()],
         layers,
         features,

@@ -61,6 +61,9 @@ pub struct Report {
     pub holes: Vec<Hole>,
     /// Edges shared by three or more faces.
     pub non_manifold_edges: Vec<[u32; 2]>,
+    /// Of those, how many have unequal numbers of faces in the two directions.
+    /// Balanced contacts still close a contour for nonzero-winding slicing.
+    pub unbalanced_edges: usize,
     /// Edges whose two faces traverse them in the same direction.
     pub flipped_edges: Vec<[u32; 2]>,
     pub degenerate_triangles: Vec<u32>,
@@ -94,6 +97,7 @@ pub fn analyze(mesh: &Mesh) -> Report {
     let mut open_edges = Vec::new();
     let mut open_faces = Vec::new();
     let mut non_manifold_edges = Vec::new();
+    let mut unbalanced_edges = 0;
     let mut flipped_edges = Vec::new();
     let mut not_closed_faces = Vec::new();
     let mut inconsistent_faces = Vec::new();
@@ -115,6 +119,9 @@ pub fn analyze(mesh: &Mesh) -> Report {
             [_, _] => {}
             _ => {
                 non_manifold_edges.push(group[0].vertices());
+                if group.iter().filter(|e| e.reversed()).count() * 2 != group.len() {
+                    unbalanced_edges += 1;
+                }
                 not_closed_faces.push(group[0].face());
             }
         }
@@ -170,6 +177,7 @@ pub fn analyze(mesh: &Mesh) -> Report {
         open_edges,
         holes,
         non_manifold_edges,
+        unbalanced_edges,
         flipped_edges,
         degenerate_triangles,
         duplicate_triangles,

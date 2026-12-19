@@ -246,20 +246,24 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "dirs",
  "eframe",
  "embed-resource",
- "glam",
+ "glam 0.34.3",
  "mesh-core",
  "mesh-repair",
  "nesting",
  "png",
  "rfd",
  "serde",
+ "serde_json",
  "support",
+ "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
@@ -708,7 +712,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -718,6 +722,8 @@ dependencies = [
  "nesting",
  "png",
  "raster",
+ "ron",
+ "serde",
  "serde_json",
  "support",
  "windows 0.101.0",
@@ -853,6 +859,27 @@ name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
+
+[[package]]
+name = "dirs"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
+dependencies = [
+ "libc",
+ "option-ext",
+ "redox_users",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "dispatch"
@@ -1444,6 +1471,12 @@ dependencies = [
 
 [[package]]
 name = "glam"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
+
+[[package]]
+name = "glam"
 version = "0.34.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
@@ -1544,6 +1577,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e"
 dependencies = [
  "gl_generator",
+]
+
+[[package]]
+name = "golf_boolmesh"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b27f3e8ed504a9609899aa38b70bbe5bbd650f2d03afba063445b3e1d0895470"
+dependencies = [
+ "glam 0.32.1",
 ]
 
 [[package]]
@@ -2002,9 +2044,9 @@ dependencies = [
 
 [[package]]
 name = "mesh-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
- "glam",
+ "glam 0.34.3",
  "rayon",
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
@@ -2012,15 +2054,16 @@ dependencies = [
 
 [[package]]
 name = "mesh-query"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mesh-core",
 ]
 
 [[package]]
 name = "mesh-repair"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
+ "golf_boolmesh",
  "mesh-core",
  "rustc-hash 2.1.4",
 ]
@@ -2125,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "nesting"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mesh-core",
  "rayon",
@@ -2523,6 +2566,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "option-ext"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2877,7 +2926,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "raster"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mesh-core",
  "thiserror 2.0.21",
@@ -2960,6 +3009,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
+dependencies = [
+ "libredox",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3241,7 +3300,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slicing"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mesh-core",
  "rayon",
@@ -3372,7 +3431,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "support"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "mesh-core",
  "mesh-query",
@@ -3488,7 +3547,7 @@ dependencies = [
 
 [[package]]
 name = "thumbnailer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "embed-resource",
  "raster",
@@ -3587,6 +3646,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

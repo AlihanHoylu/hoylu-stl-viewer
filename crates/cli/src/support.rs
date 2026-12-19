@@ -15,6 +15,9 @@ pub enum Command {
     Generate {
         #[command(flatten)]
         args: Args,
+        /// Baskı yönünü otomatik seçer. Girilen X/Y açılarını da aday olarak dener.
+        #[arg(long)]
+        auto_orient: bool,
         /// Dosyaların yazılacağı klasör.
         #[arg(long, short, default_value = ".")]
         out: PathBuf,
@@ -41,7 +44,7 @@ pub struct Args {
 pub fn run(command: &Command) -> Result<()> {
     match command {
         Command::Analyze(args) => analyze(args),
-        Command::Generate { args, out } => generate(args, out),
+        Command::Generate { args, out, auto_orient } => generate(args, out, *auto_orient),
     }
 }
 
@@ -49,17 +52,37 @@ fn load(args: &Args) -> Result<(Profile, Mesh, u128)> {
     let profile = Profile::load(&args.profile)?;
     let start = Instant::now();
     let soup = stl::read_file(&args.input).with_context(|| format!("{} okunamadı", args.input.display()))?;
-    let mesh = Mesh::from_triangles(&soup);
+    let mut mesh = Mesh::from_triangles(&soup);
     let read_ms = start.elapsed().as_millis();
-    let (prepared, _) = support::prepare(&mesh, args.rotate_x, args.rotate_y, profile.supports.elevation);
-    Ok((profile, prepared, read_ms))
+    if support::retry_without_duplicates(&mesh_core::analyze(&mesh)) {
+        support::remove_repeated_faces(&mut mesh);
+    }
+    Ok((profile, mesh, read_ms))
 }
 
-fn generate(args: &Args, out: &std::path::Path) -> Result<()> {
-    let (profile, model, read_ms) = load(args)?;
-    let g = match support::generate(&model, &profile) {
-        Ok(g) => g,
-        Err(e) => bail!("{}: {e}", args.input.display()),
+fn generate(args: &Args, out: &std::path::Path, auto_orient: bool) -> Result<()> {
+    let (profile, mesh, read_ms) = load(args)?;
+    let initial = [args.rotate_x, args.rotate_y];
+    let (model, g, rotate, search) = if auto_orient {
+        let result = support::orientation::search(&mesh, &profile, initial, |_, _| true)
+            .with_context(|| format!("{} için yön seçilemedi", args.input.display()))?;
+        let best = &result.report.ranked[0];
+        let [x, y] = best.rotate_deg;
+        println!(
+            "Otomatik yön X {x}° · Y {y}° · {} yön tarandı · {} sonuç karşılaştırıldı · en büyük kesit {} mm²",
+            result.report.screened,
+            result.report.ranked.len(),
+            num(best.peak_area_mm2, 1)
+        );
+        if !best.validated {
+            eprintln!("Uyarı: Hiçbir aday doğrulamadan geçmedi. En iyi sonuç yalnızca önizlemedir.");
+        }
+        (result.model, result.generated, [x, y], Some(result.report))
+    } else {
+        let (prepared, _) = support::prepare(&mesh, initial[0], initial[1], profile.supports.elevation);
+        let g = support::generate(&prepared, &profile)
+            .with_context(|| format!("{} desteklenemedi", args.input.display()))?;
+        (prepared, g, initial, None)
     };
     print_summary(args, &profile, &g.placement.analysis, read_ms);
     let v = &g.validation;
@@ -111,21 +134,23 @@ fn generate(args: &Args, out: &std::path::Path) -> Result<()> {
     write("model.stl", &model)?;
     write("supports.stl", &g.supports)?;
     let combined = write("supported.stl", &g.combined(&model))?;
-    let report = out.join("report.json");
+    let report = args.report.clone().unwrap_or_else(|| out.join("report.json"));
     let json = serde_json::json!({
         "input": args.input.display().to_string(),
-        "rotate_deg": [args.rotate_x, args.rotate_y],
+        "rotate_deg": rotate,
+        "orientation": search,
         "profile": &profile,
         "result": &g,
     });
     std::fs::write(&report, serde_json::to_string_pretty(&json)?)
         .with_context(|| format!("{} yazılamadı", report.display()))?;
-    println!("Kaydedildi → {} (ve model.stl, supports.stl, report.json)", combined.display());
+    println!("Kaydedildi → {} (ve model.stl, supports.stl) · Rapor → {}", combined.display(), report.display());
     Ok(())
 }
 
 fn analyze(args: &Args) -> Result<()> {
-    let (profile, prepared, read_ms) = load(args)?;
+    let (profile, mesh, read_ms) = load(args)?;
+    let (prepared, _) = support::prepare(&mesh, args.rotate_x, args.rotate_y, profile.supports.elevation);
     let analysis = match support::analyze(&prepared, &profile) {
         Ok(a) => a,
         Err(e) => bail!("{}: {e}", args.input.display()),
@@ -146,6 +171,12 @@ fn analyze(args: &Args) -> Result<()> {
 }
 
 fn print_summary(args: &Args, profile: &Profile, a: &ModelAnalysis, read_ms: u128) {
+    if a.unbalanced_edges > 0 {
+        eprintln!(
+            "Uyarı: {} dengesiz çoklu kenar var. Kesitler eksik çıkabilir, baskıdan önce kontrol edin.",
+            a.unbalanced_edges
+        );
+    }
     let [lo, hi] = a.bounds;
     let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
     let l = &a.layers;

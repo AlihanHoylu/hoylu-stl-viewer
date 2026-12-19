@@ -153,6 +153,46 @@ fn analysis_is_deterministic() {
 }
 
 #[test]
+fn balanced_edge_contact_can_be_supported_without_repair() {
+    let a = cuboid(Vec3::ZERO, Vec3::ONE);
+    let b = cuboid(Vec3::new(1.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 1.0));
+    let soup: Vec<_> = a.iter_triangles().chain(b.iter_triangles()).collect();
+    let mesh = Mesh::from_triangles(&soup);
+    let report = check_mesh(&mesh);
+    assert!(!report.is_print_ready());
+    assert_eq!(report.non_manifold_edges.len(), 1);
+    assert_eq!(report.unbalanced_edges, 0);
+    let p = profile();
+    assert!(check_model(&report, &p).is_ok());
+    let (prepared, _) = prepare(&mesh, 0.0, 0.0, p.supports.elevation);
+    assert!(!generate(&prepared, &p).unwrap().struts.is_empty());
+}
+
+#[test]
+fn duplicate_face_is_filtered_on_a_copy_without_hiding_other_defects() {
+    let p = profile();
+    let mut mesh = cuboid(Vec3::ZERO, Vec3::ONE);
+    let [a, b, c] = mesh.triangles[0];
+    mesh.triangles.push([b, c, a]);
+    let report = check_mesh(&mesh);
+    assert_eq!(report.unbalanced_edges, 3);
+    assert!(retry_without_duplicates(&report));
+    let (mut prepared, _) = prepare(&mesh, 0.0, 0.0, p.supports.elevation);
+    remove_repeated_faces(&mut prepared);
+    assert_eq!(mesh.triangles.len(), 13);
+    assert_eq!(prepared.triangles.len(), 12);
+    assert!(check_model(&check_mesh(&prepared), &p).is_ok());
+    prepared.triangles.push([a, c, b]);
+    remove_repeated_faces(&mut prepared);
+    assert_eq!(prepared.triangles.len(), 13);
+    let preview = generate(&prepared, &p).expect("orange warnings still allow supports");
+    assert_eq!(preview.placement.analysis.unbalanced_edges, 3);
+    assert!(!preview.validation.ok);
+    mesh.triangles.remove(6);
+    assert!(!retry_without_duplicates(&check_mesh(&mesh)));
+}
+
+#[test]
 fn open_meshes_are_refused() {
     let mut open = cuboid(Vec3::ZERO, Vec3::ONE);
     open.triangles.pop();
@@ -324,7 +364,10 @@ fn a_cube_gets_printable_supports() {
     assert!(g.unroutable.is_empty());
     assert_eq!(g.struts.len(), g.placement.selection.chosen.len());
     assert!(g.struts.iter().all(|s| s.tilt_deg == 0.0 && s.bend.is_none()), "nothing is in the way");
-    let check = mesh_core::analyze(&g.supports);
+    let reloaded = Mesh::from_triangles(&g.supports.iter_triangles().collect::<Vec<_>>());
+    let check = mesh_core::analyze(&reloaded);
+    assert_eq!(check.shells.len(), g.struts.len());
+    assert!(check.duplicate_triangles.is_empty());
     assert!(check.is_print_ready());
     assert!(check.shells.iter().all(|s| s.signed_volume > 0.0));
     // No raft: every base stands on the plate; the model where prepare put it.

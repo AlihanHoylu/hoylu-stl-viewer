@@ -7,5 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+golf_boolmesh = "0.3.0"
 mesh-core.workspace = true
 rustc-hash.workspace = true

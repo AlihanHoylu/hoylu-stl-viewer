@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, StrokeKind, ThemePreference, Ui, vec2,
 };
 
-use crate::app::Settings;
+use crate::app::{Settings, connections};
 use crate::theme::{self, Button, Icon};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,11 +10,17 @@ pub(super) enum Page {
     General,
     View,
     Plate,
+    Connections,
     Shortcuts,
 }
 
 /// Changes are live. Closing the dialog keeps the current preferences.
-pub(super) fn show(ctx: &egui::Context, settings: &mut Settings, page: &mut Page) -> bool {
+pub(super) fn show(
+    ctx: &egui::Context,
+    settings: &mut Settings,
+    page: &mut Page,
+    connections: &mut Option<connections::Panel>,
+) -> bool {
     let frame = egui::Frame::window(&ctx.global_style()).inner_margin(22).corner_radius(18);
     let modal = egui::Modal::new(egui::Id::unique("preferences")).frame(frame).show(ctx, |ui| {
         ui.set_width(624.0);
@@ -38,6 +44,7 @@ pub(super) fn show(ctx: &egui::Context, settings: &mut Settings, page: &mut Page
                     (Page::General, "Genel", Icon::Settings),
                     (Page::View, "3B görünüm", Icon::Cube),
                     (Page::Plate, "Baskı tablası", Icon::Plates),
+                    (Page::Connections, "Bağlantılar", Icon::Link),
                     (Page::Shortcuts, "Kısayollar", Icon::Keyboard),
                 ] {
                     if ui.add(Button::ghost(label).icon(icon).selected(*page == tab).wide().left_aligned()).clicked() {
@@ -58,13 +65,21 @@ pub(super) fn show(ctx: &egui::Context, settings: &mut Settings, page: &mut Page
                         ui.add_space(6.0);
                         hint(ui, "Tabla ölçüleri her iki ekranda da kullanılır. Yerleşim ayarlarını değiştirirseniz parçaları yeniden dizin.");
                     }
+                    Page::Connections => {
+                        let panel = connections.get_or_insert_with(|| connections::Panel::new(settings.mcp_root.as_ref()));
+                        panel.show(ui, &mut settings.mcp_root);
+                    }
                     Page::Shortcuts => shortcuts(ui),
                 }
             });
         });
         ui.separator();
         ui.horizontal(|ui| {
-            hint(ui, "Değişiklikler otomatik kaydedilir.");
+            if *page == Page::Connections {
+                hint(ui, "Bağlantılar yalnızca bu bilgisayarda geçerlidir.");
+            } else {
+                hint(ui, "Değişiklikler otomatik kaydedilir.");
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(Button::primary("Tamam").width(100.0)).clicked() {
                     ui.close();
@@ -184,6 +199,7 @@ mod tests {
     /// Exercise the actual labels and click targets without a GPU or desktop session.
     fn click(ctx: &egui::Context, settings: &mut Settings, page: &mut Page, label: &str) -> bool {
         let mut closed = false;
+        let mut connections = None;
         let mut frame = |events| {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 620.0))),
@@ -191,7 +207,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |_| closed = show(ctx, settings, page));
+            let mut output = ctx.run_ui(input, |_| closed = show(ctx, settings, page, &mut connections));
             output.textures_delta.clear();
             output.shapes
         };
@@ -249,6 +265,8 @@ mod tests {
         assert!(!settings.show_plate && !settings.show_defects && !settings.show_axes);
         assert!(!click(&ctx, &mut settings, &mut page, "Baskı tablası"));
         assert!(page == Page::Plate);
+        assert!(!click(&ctx, &mut settings, &mut page, "Bağlantılar"));
+        assert!(page == Page::Connections);
         assert!(!click(&ctx, &mut settings, &mut page, "Kısayollar"));
         assert!(page == Page::Shortcuts);
         assert!(click(&ctx, &mut settings, &mut page, "Tamam"));

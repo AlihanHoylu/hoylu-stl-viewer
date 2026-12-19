@@ -18,6 +18,8 @@ mesh-repair.workspace = true
 nesting.workspace = true
 png.workspace = true
 raster.workspace = true
+ron = "0.12.3"
+serde.workspace = true
 serde_json.workspace = true
 support.workspace = true
 

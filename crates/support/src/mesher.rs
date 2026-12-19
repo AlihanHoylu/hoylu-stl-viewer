@@ -8,27 +8,66 @@ use mesh_core::glam::{Vec2, Vec3};
 /// Appends a frustum from `a` (radius `ra`) to `b` (radius `rb`) with `sides` sides.
 pub fn frustum(out: &mut Mesh, a: Vec3, b: Vec3, ra: f32, rb: f32, sides: u32) {
     let axis = (b - a).normalize_or_zero();
-    if axis == Vec3::ZERO {
-        return;
+    if axis != Vec3::ZERO {
+        sweep(out, &[(a, ra, axis), (b, rb, axis)], sides);
     }
-    let (u, v) = (axis.any_orthonormal_vector(), axis.cross(axis.any_orthonormal_vector()));
+}
+
+/// Share the joint rings. Closing each segment separately leaves pairs of
+/// coincident faces when the STL is read back and equal vertices are welded.
+pub(crate) fn strut(out: &mut Mesh, segments: &[crate::Segment], sides: u32) {
+    let mut rings = Vec::new();
+    let mut previous: Option<(f32, Vec3)> = None;
+    for g in segments {
+        let (a, b) = (Vec3::from(g.from), Vec3::from(g.to));
+        let axis = (b - a).normalize_or_zero();
+        if axis == Vec3::ZERO {
+            continue;
+        }
+        if let Some((radius, incoming)) = previous {
+            let normal = (axis + incoming).normalize();
+            rings.push((a, radius, normal));
+            if radius != g.r_from {
+                // A step at the breakaway neck needs an annulus.
+                rings.push((a, g.r_from, normal));
+            }
+        } else {
+            rings.push((a, g.r_from, axis));
+        }
+        previous = Some((g.r_to, axis));
+    }
+    if let Some((radius, axis)) = previous {
+        rings.push((Vec3::from(segments.last().unwrap().to), radius, axis));
+        sweep(out, &rings, sides);
+    }
+}
+
+/// Carry a radial vector along the strut so adjacent rings do not twist.
+fn sweep(out: &mut Mesh, rings: &[(Vec3, f32, Vec3)], sides: u32) {
     let base = out.positions.len() as u32;
-    out.positions.push(a);
-    out.positions.push(b);
-    for (center, r) in [(a, ra), (b, rb)] {
+    out.positions.push(rings[0].0);
+    out.positions.push(rings.last().unwrap().0);
+    let mut u = rings[0].2.any_orthonormal_vector();
+    for (i, &(center, r, axis)) in rings.iter().enumerate() {
+        let v = axis.cross(u).normalize();
+        u = v.cross(axis);
         for s in 0..sides {
             let t = std::f32::consts::TAU * s as f32 / sides as f32;
             out.positions.push(center + (u * t.cos() + v * t.sin()) * r);
         }
-    }
-    let ring_a = |s: u32| base + 2 + s % sides;
-    let ring_b = |s: u32| base + 2 + sides + s % sides;
-    for s in 0..sides {
-        // Cap at `a` faces against the axis, cap at `b` along it.
-        out.triangles.push([base, ring_a(s + 1), ring_a(s)]);
-        out.triangles.push([base + 1, ring_b(s), ring_b(s + 1)]);
-        out.triangles.push([ring_a(s), ring_a(s + 1), ring_b(s + 1)]);
-        out.triangles.push([ring_a(s), ring_b(s + 1), ring_b(s)]);
+        let ring = |s: u32| base + 2 + i as u32 * sides + s % sides;
+        for s in 0..sides {
+            let (a, b) = (ring(s), ring(s + 1));
+            if i == 0 {
+                out.triangles.push([base, b, a]);
+            } else {
+                out.triangles.push([a - sides, b - sides, b]);
+                out.triangles.push([a - sides, b, a]);
+            }
+            if i + 1 == rings.len() {
+                out.triangles.push([base + 1, a, b]);
+            }
+        }
     }
 }
 

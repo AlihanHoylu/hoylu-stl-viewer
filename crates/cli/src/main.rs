@@ -9,6 +9,7 @@ use mesh_core::{Mesh, Report, analyze, stl};
 use mesh_repair::Outcome;
 
 mod arrange;
+mod mcp;
 #[cfg(windows)]
 mod shell;
 mod support;
@@ -29,6 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Yerel AI istemcileri için stdio MCP sunucusunu çalıştırır.
+    Mcp(mcp::Args),
     /// Açık kenarları, delikleri ve diğer mesh hatalarını raporlar.
     Analyze {
         files: Vec<PathBuf>,
@@ -83,6 +86,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(command) = cli.command else { return open_app(&cli.files) };
     match command {
+        Command::Mcp(args) => mcp::serve(args)?,
         Command::Analyze { files, json } => {
             for path in &files {
                 analyze_file(path, json)?;
@@ -149,7 +153,7 @@ fn repair_file(input: &Path, output: &Path, options: &mesh_repair::Options) -> R
     println!("Önce: {}", if before.is_print_ready() { "baskıya hazır" } else { "onarım gerekli" });
 
     let start = Instant::now();
-    let (fixed, summary) = mesh_repair::repair(&mesh, options);
+    let (fixed, summary) = mesh_repair::autofix(&mesh, options);
     let repair_ms = start.elapsed().as_millis();
     let after = analyze(&fixed);
     print_summary(&summary, &after);
@@ -178,6 +182,9 @@ fn print_summary(s: &mesh_repair::Summary, after: &Report) {
         }
     };
     line("Silinen bozuk/çift üçgen", s.removed_triangles);
+    line("Silinen artık kabuk", s.discarded_shells);
+    line("Birleşmeyle azalan kabuk", s.joined_shells);
+    line("Ayrı tutulan kabuk grubu", s.union_skipped);
     line("Birleştirilen köşe (çatlak)", s.stitched_vertices);
     line("Yönü düzeltilen üçgen", s.flipped_triangles);
     line("Kapatılan delik", s.holes_filled);

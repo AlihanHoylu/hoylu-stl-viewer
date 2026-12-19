@@ -12,10 +12,12 @@
 //! When stitching leaves the mesh worse than filling the holes as they are,
 //! the result without stitching is returned instead.
 //!
-//! Intersections between shells are left alone: pre-supported models are
-//! meant to overlap and resin slicers handle that.
+//! `repair` preserves independent shells. `autofix` also unions solid bodies
+//! and leaves long boundaries for interactive `fill_hole`.
 
+mod autofix;
 mod local;
+pub use autofix::{autofix, fill_hole};
 
 use std::collections::VecDeque;
 
@@ -45,6 +47,10 @@ impl Default for Options {
 pub struct Summary {
     /// Triangles with a repeated corner, or the same corners as an earlier triangle.
     pub removed_triangles: usize,
+    pub added_files: usize,
+    pub discarded_shells: usize,
+    pub joined_shells: usize,
+    pub union_skipped: usize,
     pub separated_edges: usize,
     pub retriangulated: usize,
     pub stitched_vertices: usize,
@@ -68,6 +74,9 @@ impl Summary {
     pub fn changed(&self) -> bool {
         // A boundary left open is a finding, not a change to the mesh.
         self.removed_triangles > 0
+            || self.added_files > 0
+            || self.discarded_shells > 0
+            || self.joined_shells > 0
             || self.separated_edges > 0
             || self.retriangulated > 0
             || self.stitched_vertices > 0
@@ -88,7 +97,11 @@ impl Summary {
 }
 
 pub fn repair(input: &Mesh, options: &Options) -> (Mesh, Summary) {
-    let stitched = repair_with(input, options, true);
+    repair_mode(input, options, false)
+}
+
+fn repair_mode(input: &Mesh, options: &Options, automatic: bool) -> (Mesh, Summary) {
+    let stitched = repair_with(input, options, true, automatic);
     if options.stitch_tolerance <= 0.0 {
         return stitched;
     }
@@ -98,7 +111,7 @@ pub fn repair(input: &Mesh, options: &Options) -> (Mesh, Summary) {
     }
     // Merging nearby corners can tangle a seam that filling the holes as they
     // are would have closed, as hole filling in other tools does.
-    let filled = repair_with(input, options, false);
+    let filled = repair_with(input, options, false, automatic);
     let other = analyze(&filled.0);
     if score(&other) < score(&report) { filled } else { stitched }
 }
@@ -112,17 +125,21 @@ fn score(report: &Report) -> (bool, usize) {
     (!report.is_print_ready(), defects)
 }
 
-fn repair_with(input: &Mesh, options: &Options, stitch_cracks: bool) -> (Mesh, Summary) {
+fn repair_with(input: &Mesh, options: &Options, stitch_cracks: bool, automatic: bool) -> (Mesh, Summary) {
     let mut mesh = input.clone();
     let mut summary = Summary { removed_triangles: remove_bad_triangles(&mut mesh), ..Default::default() };
     if stitch_cracks && options.stitch_tolerance > 0.0 {
         summary.stitched_vertices = stitch(&mut mesh, options.stitch_tolerance);
         summary.removed_triangles += remove_bad_triangles(&mut mesh);
     }
+    if automatic {
+        // Try to reconnect cracked faces before classifying isolated debris.
+        summary.discarded_shells = autofix::discard_debris(&mut mesh);
+    }
     summary.flipped_triangles = orient(&mut mesh);
     if options.fill_holes {
         let before = mesh.triangles.len();
-        (summary.holes_filled, summary.holes_left) = fill_holes(&mut mesh);
+        (summary.holes_filled, summary.holes_left) = fill_holes(&mut mesh, automatic);
         summary.added_triangles = mesh.triangles.len() - before;
     }
     if options.stitch_tolerance > 0.0 {
@@ -254,15 +271,16 @@ fn orient(mesh: &mut Mesh) -> usize {
 }
 
 /// Returns (filled, left open).
-fn fill_holes(mesh: &mut Mesh) -> (usize, usize) {
+fn fill_holes(mesh: &mut Mesh, automatic: bool) -> (usize, usize) {
     let report = analyze(mesh);
     let mut existing = Existing::around(mesh, &report);
     let (mut filled, mut left) = (0, 0);
     for hole in &report.holes {
-        if !hole.closed || hole.vertices.len() < 3 {
+        if !hole.closed || hole.vertices.len() < 3 || (automatic && hole.vertices.len() > MAX_TRIANGULATED_HOLE) {
             left += 1;
             continue;
         }
+        let start = mesh.triangles.len();
         for boundary in simple_loops(&hole.vertices) {
             if boundary.len() <= MAX_TRIANGULATED_HOLE {
                 triangulate_min_area(mesh, &boundary, &mut existing);
@@ -270,7 +288,11 @@ fn fill_holes(mesh: &mut Mesh) -> (usize, usize) {
                 fan(mesh, &boundary);
             }
         }
-        filled += 1;
+        if mesh.triangles.len() == start {
+            left += 1;
+        } else {
+            filled += 1;
+        }
     }
     (filled, left)
 }
@@ -380,6 +402,11 @@ fn triangulate_min_area(mesh: &mut Mesh, boundary: &[u32], existing: &mut Existi
             cost[i * n + j] = best;
             split[i * n + j] = best_k as u32;
         }
+    }
+    // If every patch would duplicate a face or reuse an interior edge,
+    // leave the rim open instead of creating a new non-manifold seam.
+    if cost[n - 1] >= CLASH {
+        return;
     }
     let mut pending = vec![(0, n - 1)];
     while let Some((i, j)) = pending.pop() {
@@ -641,6 +668,18 @@ mod tests {
         let n = segments as f64;
         let expected = 0.5 * n * (r as f64).powi(2) * (std::f64::consts::TAU / n).sin() * h as f64;
         assert!((volume(&report) - expected).abs() / expected < 1e-4);
+    }
+
+    #[test]
+    fn autofix_leaves_long_boundaries_for_individual_fill() {
+        let mesh = open_tube(MAX_TRIANGULATED_HOLE as u32 + 50, 20.0, 5.0);
+        let (open, s) = autofix(&mesh, &Options::default());
+        assert_eq!(s.holes_left, 2);
+        let (first, s) = fill_hole(&open, 0).unwrap();
+        assert_eq!(s.holes_left, 1);
+        let (closed, s) = fill_hole(&first, 0).unwrap();
+        assert_eq!(s.holes_left, 0);
+        assert!(analyze(&closed).is_print_ready());
     }
 
     #[test]

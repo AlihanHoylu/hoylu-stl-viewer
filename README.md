@@ -4,7 +4,7 @@ HoyluPP (Print Preparation), STL modellerini reçine baskıya hazırlamak için 
 
 - STL görüntüleme (binary ve ASCII, milyonlarca üçgen); 3B, üst, ön, sağ, sol, arka ve alt görünümler, perspektif/ortografik
 - Açık yüzey (delik), manifold olmayan kenar, ters yüz, ters kabuk tespiti
-- Onarım: çatlak dikme, yön düzeltme, delik kapatma (8 şeklinde sınırlar dahil), ters kabuk düzeltme
+- AutoFix ile katı birleştirme, artık yüz temizliği, çatlak dikme, yön düzeltme ve tek tek delik kapatma
 - Destekleme (geliştirme aşamasında, kuyumculuk için): adacık ve çıkıntı analizi, yüzük tanıma, desteklerin yerinin seçilmesi, modele çarpmadan tablaya inen düz veya eğik gövdeler, son katman doğrulaması
 - Windows Gezgini'nde `.stl` dosya simgelerinde önizleme (GPU'suz, ~270 KB'lık eklenti)
 - Tabla dizimi: parçaları adetleriyle ya da tabladaki alan paylarıyla (ör. %50 / %50), birbirine değmeden tek tablaya dizer, sığmayan adetler için uyarır; 90°, 45° veya serbest açı; tabla tek STL olarak kaydedilir
@@ -71,17 +71,21 @@ Bakış yönünü değiştirmek için sol alttaki eksen göstergesine tıklayın
 
 ## Model kontrolü ve onarım
 
-Üçgen ve kabuk sayıları modelin yapısını gösterir. Açık kenar sayısı sıfır olsa bile aynı kenarı üç veya daha fazla yüz paylaşabilir. **Onar** işleminden sonra HoyluPP modeli yeniden analiz eder ve çözülemeyen sorunları gösterir.
+**Onar · AutoFix** tek STL içindeki kesişen katıları birleştirir. Ayrı STL dosyalarını Rhino’dan aynı koordinat sisteminde dışa aktardıysanız birini açıp **STL ekle ve birleştir…** ile diğerlerini seçin. Parçalar kendiliğinden hizalanmaz. Birbirine değmeyen gövdeler aynı dosyada ayrı kalır. İşlem dosyalara yazmaz. **Son işlemi geri al** bir adım geri döner. Sonucu **Kaydet…** ile ayrı bir STL olarak saklayabilirsiniz.
 
-Onarım önce birbirine 0,01 mm'den yakın açık kenar köşelerini birleştirir (çatlak dikme), sonra delikleri kapatır. Delik sınırı aynı köşeden iki kez geçiyorsa (8 şekli) iki ayrı halkaya bölünüp ayrı ayrı doldurulur. Doldurma, modelde zaten var olan bir kenarı ya da üçgeni yeniden kullanmaz; böylece kapanan delik yerine yeni bir "üç yüzün paylaştığı kenar" hatası oluşmaz. Köşe birleştirme bir dikişi düğümleyip sonucu kötüleştirirse HoyluPP, Magics'teki delik doldurma gibi, delikleri birleştirme yapmadan olduğu gibi kapatan sonucu seçer.
+AutoFix açık kenar köşelerini varsayılan olarak 0,01 mm içinde birleştirir. Çift yüzleri, bağımsız tek üçgenleri ve yüzey alanı olmayan artık kabukları ayıklar. Ters yönleri düzeltir, kapalı sınırları üçgenler ve kesişen katıların birleşimini hesaplar. Başka bir katının tamamen içinde kalan katı da birleşime dahil olur. İç boşluk tasarlanmış modellerde sonucu özellikle kontrol edin. Birleşimden sonra STL hassasiyetinde kenarları, hacmi ve dış ölçüleri denetler. Kontrolü geçemeyen birleşimin yerine önceki geometriyi korur.
+
+**Delikler** bölümünde numaraya tıklayarak açıklığa odaklanın. **Deliği kapat** (Fill Hole) yalnızca o sınırı kapatır. 400 kenarı aşan halkalar otomatik kapatma yerine bu adıma bırakılır. Uzun bir halkanın merkezinden oluşturulan yama ters katlanıyorsa işlem reddedilir. Uçları birleşmeyen açık zincirler ve sıfır alanlı üçgen uyarıları delik gibi doldurulmaz. Komut satırında `hoylu repair` aynı AutoFix işlemini uygular, `--no-fill` delik kapatmayı atlar.
 
 Varsayılan onarım, 0,1 mm ve altındaki kısa kenarlarda dört yüzün dengeli biçimde buluştuğu temasları ayırmayı dener. Çok ince yüzleri de yeniden üçgenler. Bu işlem, tabla koordinatlarına taşınan üçgenlerin STL'ye yazılırken sıfır alana düşmesini azaltır. Komut satırında `--tolerance 0` bu yerel düzeltmeleri ve çatlak dikmeyi kapatır. Onarılan dosyayı kaydettikten sonra dilimleyicide katmanları ve destekleri kontrol edin.
 
 ## Destekleme
 
-**Model hazırlama** ekranındaki **Destekleme** bölümü, onarılmış (baskıya hazır) modele destek üretir. Ayrıntılı tasarım `docs/support-engine-*.md` belgelerinde.
+**Model hazırlama** ekranındaki **Destekleme** bölümü, dilimlemeyi engellemeyen uyarılarda açık kalır. Sarı üçgen uyarıları ve turuncu çoklu kenarlar destek üretimini engellemez. Tekrarlanan yüzler dengeyi bozuyorsa aynı yönlü kopyalar geçici modelden ayıklanır ve model yeniden denetlenir. Kaynak STL değişmez. Çoklu kenarlarda yön dengesizliği sürüyorsa sonuç önizleme olarak değerlendirilir ve son doğrulama başarılı sayılmaz. Açık kenarlar, ters yönlü komşu yüzler ve yazıcı çözünürlüğünde anlamlı ters kabuklar için önce onarım gerekir. Ayrıntılı tasarım `docs/support-engine-*.md` belgelerinde.
 
 - **Baskı yönü**: model önce X, sonra Y ekseninde döndürülür (derece). 0° modeli dosyadaki hâliyle basar.
+- **Otomatik yön bul ve destekle** seçili profille yaklaşık 266 yönü tarar. Mevcut X/Y değerlerini ve dosyadaki yönü de dener. Uygun adaylardan en fazla 14 tanesinde (500 bin üçgen üzerinde 10) destekleri üretir, en iyi açının çevresinde 5° aralıkla dört ek yönü kontrol eder. Arama sırasında **İptal** ile bir sonraki denemeyi durdurabilirsiniz.
+- **En iyi 3 yön** altında adayları karşılaştırıp başka bir açıya geçebilirsiniz. Motor önce doğrulamadan geçmiş sonuçları, ardından daha az havada başlayan bölge ve eksik destek içerenleri tercih eder. Eşitlikte en büyük model kesitini, yüksekliği, temas yüzeylerini, söküm maliyetini, destek sayısını, hacmini ve tabla temas alanını değerlendirir. Hiçbir yön doğrulanmadıysa öneri yalnızca önizlemedir. Sınırlı arama ve katman kontrolü fiziksel baskı garantisi vermez.
 - **Destekle**: model katman katman, yazıcı pikseli çözünürlüğünde dilimlenir. Desteksiz başlayan bölgeler (adacıklar) ve önceki katmandan fazla taşan çıkıntılar bulunur. Birkaç katman içinde desteklenen gövdeye kaynayan çok küçük adacıklara (ör. doku boncukları) ayrı destek konmaz. Her ihtiyacı karşılayan en az maliyetli uç seti seçilir; yüzükte iç yüz, dış yüz, yan ve baş ayrı kurallarla değerlendirilir. Gövdeler modele güvenlik mesafesinden yaklaşmadan doğrudan tablaya iner; önü kapalıysa eğilir ya da kırılarak iner.
 - **Son doğrulama**: model ve destekler birlikte dilimlenir; havada başlayan bölge ya da desteklenemeyen nokta varsa uyarı çıkar.
 - **Destekli kaydet…** model ve destekleri tek STL olarak yazar. **Destekli tablaya** modeli destekleriyle birlikte Tabla dizimi ekranına ekler.
@@ -92,8 +96,11 @@ Komut satırından:
 
 ```sh
 hoylu support analyze yuzuk.stl --profile profiles/yuzuk-baslangic.json
+hoylu support generate yuzuk.stl --profile profiles/yuzuk-baslangic.json --auto-orient --out otomatik
 hoylu support generate yuzuk.stl --profile profiles/yuzuk-baslangic.json --rotate-x 0 --out cikti   # model.stl, supports.stl, supported.stl, report.json
 ```
+
+Otomatik aramada `report.json` içindeki `rotate_deg` seçilen açıları, `orientation.screened` ön tarama sayısını ve `orientation.ranked` tam çözünürlükte karşılaştırılan sonuçları en iyi adaydan başlayarak verir.
 
 ## Tabla dizimi
 
@@ -113,6 +120,43 @@ Gezgin'den:
 - Bir klasöre ya da klasörün boş yerine sağ tık → **HoyluPP ile tablaya diz** (klasördeki tüm STL'ler)
 
 Windows 11'de bunlar sağ tık menüsünde **Daha fazla seçenek göster** altındadır.
+
+## Yapay zekâ ile tabla hazırlama (MCP)
+
+HoyluPP'de **Ayarlar → Bağlantılar** bölümünü açın. **Klasör seç** ile STL dosyalarınızın bulunduğu klasörü belirleyin. **Claude’a bağlan** veya **Codex’e bağlan** düğmesine basın. HoyluPP yerel sunucuyu sınar ve seçtiğiniz uygulamaya kaydeder. Claude Desktop'ı tamamen kapatıp yeniden açın veya Codex'te yeni bir oturum başlatın. Bundan sonra HoyluPP penceresini açık tutmanız gerekmez.
+
+Klasörü değiştirirseniz ilgili uygulamanın yanındaki **Bağlantıyı güncelle** düğmesine basın. **Bağlantıyı kes** yalnızca o uygulamadaki Hoylu kaydını kaldırır. Değişikliğin uygulanması için istemciyi yeniden başlatın.
+
+Codex'i terminalden bağlamak isterseniz `hoylu` komutunun bulunduğu bir terminalde model klasörüne geçin ve sunucuyu bir kez kaydedin.
+
+```sh
+codex mcp add hoylu -- hoylu mcp --root "$PWD"
+```
+
+Diğer yerel MCP istemcilerinde stdio komutu olarak `hoylu mcp --root "/model/klasörü"` kullanın. Sunucu yalnız seçilen klasör ve çıktı klasöründeki STL ve profil JSON dosyalarını açar. Yeni işler `HoyluPP-Ciktilar` altında ayrı klasörlere yazılır. Çıktı konumu sunucu başlatılırken `--output` ile seçilebilir. Kaynak dosyalar değişmez.
+
+Yeni bir sohbette “Bu STL’yi Hoylu’da supportla, tablaya diz” veya “Kayıtlı tablayı kullan, bu küpeden 4 adet hazırla” diyebilirsiniz.
+
+| Araç | İşlem |
+|---|---|
+| `hoylu_settings` | Kayıtlı tabla ayarlarını ve destek profilinin kalibrasyon durumunu getirir. |
+| `hoylu_find_models` | Dosya adında `query` geçen STL’leri bulur. |
+| `hoylu_inspect` | STL ölçülerini ve geometri hatalarını raporlar. |
+| `hoylu_autofix` | STL’yi onarır ve kopyasını kaydeder. |
+| `hoylu_prepare_plate` | Ham STL’leri onarır, yön seçer, destekler, dizer ve son konumlarında katmanları kontrol eder. |
+| `hoylu_arrange` | Önceden desteklenmiş STL’leri doğrudan dizer ve kontrol eder. |
+
+Örnek `hoylu_prepare_plate` parametreleri
+
+```json
+{"models":[{"path":"kupe.stl","count":2}],"plate_mm":[113.3,125,113],"gap_mm":0.2,"margin_mm":2}
+```
+
+Tabla ölçüsü verilmezse form destekleyen istemcilerde ölçü sorulur. Formu boş bırakınca, reddedince veya 20 saniye yanıt vermeyince son kaydedilen HoyluPP tabla ayarları kullanılır. İptal ederseniz işlem durur. Form desteklemeyen istemcilerde veya `ask_dimensions=false` ile kayıtlı ayarlar doğrudan kullanılır. Kayıt yoksa tabla ölçüleri profilden alınır. `profile` ile özel bir destek profili seçilebilir.
+
+Her modelden varsayılan olarak bir adet yerleştirilir. Tablayı doldurmak için `count` vermeden `fill=true` kullanın. Model boyutu korunur. Ham modelde `width_mm` açıkça verilirse modelin ilk X genişliği bu değere eşit olacak şekilde orantılı ölçekleme yapılır.
+
+`tabla.stl` yanında `tabla.png` ve `report.json` kaydedilir. Eksik adet veya başarısız doğrulama durumunda çıktı `preview_only` olarak işaretlenir ve `tabla-onizleme.stl` adıyla yazılır. Hiçbir parça sığmazsa araç hata döndürür. Başlangıç profili kalibre edilmemiştir. STL’yi yazıcınıza uygun dilimleyicide kontrol edip dilimlemeniz gerekir. Sunucu yazıcıya iş göndermez.
 
 ## Durum
 
